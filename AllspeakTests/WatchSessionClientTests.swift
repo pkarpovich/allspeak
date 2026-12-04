@@ -1373,7 +1373,7 @@ struct WatchSessionClientTests {
         #expect(Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
     }
 
-    @Test("newer metadata than the snapshot drops the snapshot's correction from the position")
+    @Test("the correction comes from the newer of the snapshot and the metadata, as the position does")
     func newerMetadataDropsCorrection() throws {
         let (client, _, _, dir) = try makeAutoClient()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1394,6 +1394,30 @@ struct WatchSessionClientTests {
 
         #expect(client.runningCorrection == nil)
         #expect(abs(client.interpolatedTime - 60) < 0.5)
+
+        let rebroadcast = PlaybackSnapshot.Correction(shift: 2, startedAt: Date().addingTimeInterval(-12))
+        client.metadata = SessionMetadata(
+            sessionID: meta.sessionID, revision: meta.revision, title: meta.title, duration: 7200, cueCount: meta.cueCount,
+            isPlaying: true, currentTime: 50, tracks: meta.tracks, activeTrackID: meta.activeTrackID, serverDate: Date().addingTimeInterval(-10),
+            fingerprintSHA: meta.fingerprintSHA, catalogID: meta.catalogID, subtitleSHA: meta.subtitleSHA, correction: rebroadcast
+        )
+        #expect(client.runningCorrection == rebroadcast)
+    }
+
+    @Test("an Undo the phone answers with nothing to undo clears the last fix")
+    func emptyUndoAnswerClearsLastFix() async throws {
+        let (client, sender, _, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        client.startAutoListen()
+        client.autoListen.lastFix = AutoListenState.Fix(shift: 2, position: 600)
+        sender.nextReply = try PlaybackSnapshot.empty.toPropertyList()
+
+        client.undoAutoSync()
+        for _ in 0..<200 where client.autoListen.lastFix != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        #expect(client.autoListen.lastFix == nil)
     }
 
     @Test("a match during a running correction takes the candidate nearest to where the correction will end")

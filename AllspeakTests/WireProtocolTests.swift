@@ -328,6 +328,15 @@ struct WireProtocolTests {
         #expect(decoded.serverDate == anchor)
     }
 
+    @Test("SessionMetadata round-trips a running correction and decodes nil without one")
+    func sessionMetadataCorrectionRoundTrip() throws {
+        let correction = PlaybackSnapshot.Correction(shift: 2.5, startedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let meta = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1, correction: correction)
+        #expect(try SessionMetadata(propertyList: try meta.toPropertyList()).correction == correction)
+        let plain = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1)
+        #expect(try SessionMetadata(propertyList: try plain.toPropertyList()).correction == nil)
+    }
+
     @Test("SessionMetadata decodes a payload without serverDate (older phone build)")
     func sessionMetadataMissingServerDate() throws {
         let meta = SessionMetadata(

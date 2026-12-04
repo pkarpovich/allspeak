@@ -672,7 +672,8 @@ final class PlaybackCoordinator {
             serverDate: Date(),
             fingerprintSHA: fingerprint?.sha256,
             catalogID: catalogSource?.catalogID,
-            subtitleSHA: catalogSource?.subtitleSHA
+            subtitleSHA: catalogSource?.subtitleSHA,
+            correction: correction
         )
     }
 

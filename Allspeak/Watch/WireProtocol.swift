@@ -74,6 +74,8 @@ import Foundation
 //                                             gets the subtitle and the
 //                                             fingerprint by these, see
 //                                             WatchCatalogDownloader)
+//   SessionMetadata.correction: Correction?  (the running auto-sync correction,
+//                                             as in PlaybackSnapshot; nil when none)
 //
 // Transports (one-way arrows reflect actual reachability semantics):
 //
@@ -329,6 +331,7 @@ struct SessionMetadata: Codable, Equatable, Sendable {
     let fingerprintSHA: String?
     let catalogID: UUID?
     let subtitleSHA: String?
+    let correction: PlaybackSnapshot.Correction?
 
     init(
         sessionID: UUID,
@@ -343,7 +346,8 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         serverDate: Date? = nil,
         fingerprintSHA: String? = nil,
         catalogID: UUID? = nil,
-        subtitleSHA: String? = nil
+        subtitleSHA: String? = nil,
+        correction: PlaybackSnapshot.Correction? = nil
     ) {
         self.sessionID = sessionID
         self.revision = revision
@@ -358,11 +362,12 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         self.fingerprintSHA = fingerprintSHA
         self.catalogID = catalogID
         self.subtitleSHA = subtitleSHA
+        self.correction = correction
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, revision, title, duration, cueCount, isPlaying, currentTime, tracks, activeTrackID, serverDate
-        case fingerprintSHA, catalogID, subtitleSHA
+        case fingerprintSHA, catalogID, subtitleSHA, correction
     }
 
     init(from decoder: any Decoder) throws {
@@ -380,6 +385,7 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         self.fingerprintSHA = try container.decodeIfPresent(String.self, forKey: .fingerprintSHA)
         self.catalogID = try container.decodeIfPresent(UUID.self, forKey: .catalogID)
         self.subtitleSHA = try container.decodeIfPresent(String.self, forKey: .subtitleSHA)
+        self.correction = try container.decodeIfPresent(PlaybackSnapshot.Correction.self, forKey: .correction)
     }
 }
 

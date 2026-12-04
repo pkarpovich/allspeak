@@ -434,13 +434,13 @@ final class WatchSessionClient: NSObject {
         interpolatedTime + (runningCorrection?.remaining(at: now()) ?? 0)
     }
 
-    // The correction a snapshot carries holds only while that snapshot is the
-    // position anchor: newer metadata comes after a pause, seek or track switch,
-    // and each of those cancels the correction on the phone.
+    // The correction comes with the position anchor it belongs to, the same
+    // newer-wins choice as progressAnchor.
     var runningCorrection: PlaybackSnapshot.Correction? {
-        guard let snapshot = lastSnapshot, let correction = snapshot.correction else { return nil }
-        if let metadataDate = metadata?.serverDate, metadataDate > snapshot.serverDate { return nil }
-        return correction
+        if let metadataDate = metadata?.serverDate, lastSnapshot.map({ metadataDate > $0.serverDate }) ?? true {
+            return metadata?.correction
+        }
+        return lastSnapshot?.correction
     }
 
     private func correct(_ match: FingerprintMatch, delta: Double) {
@@ -475,9 +475,8 @@ final class WatchSessionClient: NSObject {
         }
         autoListen.correctionsPausedUntil = now().addingTimeInterval(AutoListenState.undoPause)
         awaitsApplyAnswer = true
-        sendCommand(.undoSync(sessionID: sessionID), snapshotReplyHandler: { [weak self] snapshot in
+        sendCommand(.undoSync(sessionID: sessionID), snapshotReplyHandler: { [weak self] _ in
             self?.awaitsApplyAnswer = false
-            guard snapshot?.sessionID == sessionID else { return }
             self?.autoListen.lastFix = nil
         }, errorHandler: { [weak self] _ in
             Task { @MainActor in
@@ -600,7 +599,8 @@ final class WatchSessionClient: NSObject {
             serverDate: snapshot.serverDate,
             fingerprintSHA: current.fingerprintSHA,
             catalogID: current.catalogID,
-            subtitleSHA: current.subtitleSHA
+            subtitleSHA: current.subtitleSHA,
+            correction: snapshot.correction
         )
     }
 }
