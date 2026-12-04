@@ -1083,7 +1083,7 @@ struct WatchSessionClientTests {
         try #require(fixture.caches[.fingerprint]).save(Self.fingerprintData, sha256: Self.listeningSHA)
         fixture.client.handleReceivedApplicationContext(try Self.catalogMeta(fingerprintSHA: Self.listeningSHA).toPropertyList())
         let listener = FakeListener()
-        fixture.client.makeListener = { _ in listener }
+        fixture.client.makeContinuousListener = { _ in listener }
         fixture.client.makeListenID = { testListenID }
         fixture.sender.sentMessages = []
         return (fixture.client, fixture.sender, listener, fixture.dir)
@@ -1096,81 +1096,6 @@ struct WatchSessionClientTests {
         matchDate: Date(timeIntervalSince1970: 1_000_000),
         chunkStart: 600
     )
-
-    @Test("startListening sends the command, starts the watch listener and forwards its events")
-    func startListeningStartsBoth() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-
-        #expect(listener.onEvent != nil)
-        #expect(client.listenPanel.phase == .listening)
-        let commands = Self.sentCommands(sender.sentMessages)
-        #expect(commands.first == .startListening(listenID: testListenID))
-        #expect(Self.reportedCommands(sender.transferredUserInfo).contains(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .start, listenSeconds: 0))))
-    }
-
-    @Test("a watch match is shown and reported to the phone as a listenEvent")
-    func watchMatchForwarded() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch), seconds: 7)
-
-        #expect(client.listenPanel.shownMatch == ListenPanelState.ShownMatch(source: .watch, match: Self.listenMatch))
-        #expect(client.listenPanel.phone.isListening)
-        let expected = WatchCommand.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 7)))
-        #expect(Self.reportedCommands(sender.transferredUserInfo).contains(expected))
-    }
-
-    @Test("watch listen events go through the transfer queue with the watch's event date")
-    func watchListenEventsQueuedWithDate() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let eventDate = Date(timeIntervalSince1970: 2_000_000)
-        client.now = { eventDate }
-
-        client.startListening()
-        listener.send(.timedOut, seconds: 120)
-
-        let reported = Self.sentCommands(sender.transferredUserInfo).compactMap { command -> ListenUpdate? in
-            guard case .listenEvent(let update) = command else { return nil }
-            return update
-        }
-        #expect(reported.map(\.phase) == [.start, .timeout])
-        #expect(reported.allSatisfy { $0.eventDate == eventDate })
-        #expect(!Self.sentCommands(sender.sentMessages).contains { command in
-            if case .listenEvent = command { return true }
-            return false
-        })
-    }
-
-    @Test("a watch listen samples telemetry and reports it after the final event")
-    func watchListenReportsSamples() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let markerURL = dir.appendingPathComponent("marker.json")
-        var clock = Date(timeIntervalSince1970: 3_000_000)
-        client.telemetry = ListenTelemetry(markerURL: markerURL, interval: .seconds(3600), now: { clock }, sample: Self.sample)
-
-        client.startListening()
-        #expect(FileManager.default.fileExists(atPath: markerURL.path))
-        clock += 5
-        client.telemetry?.record()
-        clock += 3
-        listener.send(.matched(Self.listenMatch), seconds: 8)
-
-        let commands = Self.sentCommands(sender.transferredUserInfo)
-        guard case .watchSamples(let telemetry) = commands.last else {
-            Issue.record("expected watchSamples last, got \(commands)")
-            return
-        }
-        #expect(telemetry.listenID == testListenID)
-        #expect(telemetry.samples.map(\.listenSeconds) == [0, 5, 8])
-        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
-    }
 
     @Test("a listen the process never finished is reported once as aborted")
     func unfinishedListenReportedAsAborted() throws {
@@ -1196,26 +1121,6 @@ struct WatchSessionClientTests {
         #expect(!FileManager.default.fileExists(atPath: markerURL.path))
     }
 
-    @Test("a listen started right after launch is not reported as the aborted one")
-    func listenAfterLaunchNotAborted() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let markerURL = dir.appendingPathComponent("marker.json")
-        client.telemetry = ListenTelemetry(markerURL: markerURL, interval: .seconds(3600), sample: Self.sample)
-
-        client.takeAbortedListen()
-        client.startListening()
-        client.reportAbortedListen()
-
-        #expect(!Self.sentCommands(sender.transferredUserInfo).contains { command in
-            if case .watchAborted = command { return true }
-            return false
-        })
-        #expect(FileManager.default.fileExists(atPath: markerURL.path))
-        listener.send(.timedOut, seconds: 120)
-        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
-    }
-
     @Test("markDesync reports the watch's film position through the transfer queue")
     func markDesyncReported() throws {
         let (client, sender, dir) = try makeClient()
@@ -1232,6 +1137,123 @@ struct WatchSessionClientTests {
 
         #expect(Self.sentCommands(sender.transferredUserInfo) == [.syncMark(SyncMark(eventDate: markDate, position: 321))])
         #expect(sender.sentMessages.isEmpty)
+    }
+
+    @Test("listen all film keeps listening and sends a shift between 1 and 10 s to the phone as a correction, with no prompt")
+    func autoListenCorrectsSmallShifts() throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+
+        client.startAutoListen()
+        #expect(client.autoListen.isOn)
+
+        listener.emit(.matched(Self.autoMatch(delta: 0.6)))
+        #expect(client.autoListen.lastMatch == Self.autoMatch(delta: 0.6))
+        #expect(client.autoListen.suggestion == nil)
+
+        listener.emit(.matched(Self.autoMatch(delta: -2.5)))
+        #expect(client.autoListen.suggestion == nil)
+        #expect(Self.sentCommands(sender.sentMessages).last == .autoSync(
+            sessionID: meta.sessionID,
+            trackTime: -2.5,
+            matchDate: Self.autoNow,
+            sha256: try #require(meta.fingerprintSHA),
+            listenID: testListenID
+        ))
+
+        listener.emit(.matched(Self.autoMatch(delta: 0.2)))
+        #expect(client.autoListen.suggestion == nil)
+        #expect(client.autoListen.isOn)
+
+        let phases = Self.reportedCommands(sender.transferredUserInfo).compactMap { command -> ListenUpdate.Phase? in
+            guard case .listenEvent(let update) = command else { return nil }
+            return update.phase
+        }
+        #expect(phases == [.start, .match, .match, .correct, .match])
+    }
+
+    @Test("a listen all film started right after launch is not reported as the aborted one")
+    func listenAfterLaunchNotAborted() throws {
+        let (client, sender, listener, dir) = try makeListeningClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let markerURL = dir.appendingPathComponent("marker.json")
+        client.telemetry = ListenTelemetry(markerURL: markerURL, interval: .seconds(3600), sample: Self.sample)
+
+        client.takeAbortedListen()
+        client.startAutoListen()
+        client.reportAbortedListen()
+
+        #expect(!Self.sentCommands(sender.transferredUserInfo).contains { command in
+            if case .watchAborted = command { return true }
+            return false
+        })
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+        listener.send(.interrupted, seconds: 120)
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    @Test("watch listen events go through the transfer queue with the watch's event date")
+    func watchListenEventsQueuedWithDate() throws {
+        let (client, sender, listener, dir) = try makeListeningClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let eventDate = Date(timeIntervalSince1970: 2_000_000)
+        client.now = { eventDate }
+
+        client.startAutoListen()
+        listener.send(.interrupted, seconds: 120)
+
+        let reported = Self.sentCommands(sender.transferredUserInfo).compactMap { command -> ListenUpdate? in
+            guard case .listenEvent(let update) = command else { return nil }
+            return update
+        }
+        #expect(reported.map(\.phase) == [.start, .interrupted])
+        #expect(reported.allSatisfy { $0.eventDate == eventDate })
+        #expect(!Self.sentCommands(sender.sentMessages).contains { command in
+            if case .listenEvent = command { return true }
+            return false
+        })
+    }
+
+    @Test("a watch listen samples telemetry and reports it after the final event")
+    func watchListenReportsSamples() throws {
+        let (client, sender, listener, dir) = try makeListeningClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let markerURL = dir.appendingPathComponent("marker.json")
+        var clock = Date(timeIntervalSince1970: 3_000_000)
+        client.telemetry = ListenTelemetry(markerURL: markerURL, interval: .seconds(3600), now: { clock }, sample: Self.sample)
+
+        client.startAutoListen()
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+        clock += 5
+        client.telemetry?.record()
+        clock += 3
+        listener.send(.interrupted, seconds: 8)
+
+        let commands = Self.sentCommands(sender.transferredUserInfo)
+        guard case .watchSamples(let telemetry) = commands.last else {
+            Issue.record("expected watchSamples last, got \(commands)")
+            return
+        }
+        #expect(telemetry.listenID == testListenID)
+        #expect(telemetry.samples.map(\.listenSeconds) == [0, 5, 8])
+        #expect(!FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    @Test("a snapshot message still goes to the snapshot path")
+    func snapshotMessageStillRouted() throws {
+        let (client, _, _, dir) = try makeListeningClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        let snapshot = PlaybackSnapshot(
+            sessionID: meta.sessionID, revision: meta.revision,
+            currentTime: 42, duration: 7200, currentIndex: 0,
+            isPlaying: true, serverDate: Date()
+        )
+
+        client.handleReceivedMessage(try snapshot.toPropertyList())
+
+        #expect(client.lastSnapshot?.currentTime == 42)
     }
 
     private func makeAutoClient() throws -> (WatchSessionClient, MockSender, FakeListener, URL) {
@@ -1321,41 +1343,6 @@ struct WatchSessionClientTests {
         #expect(Self.sessionRequests(sender) == 1)
         #expect(client.autoListen.isOn)
         #expect(client.metadata != nil)
-    }
-
-    @Test("listen all film keeps listening and sends a shift between 1 and 10 s to the phone as a correction, with no prompt")
-    func autoListenCorrectsSmallShifts() throws {
-        let (client, sender, listener, dir) = try makeAutoClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let meta = try #require(client.metadata)
-
-        client.startAutoListen()
-        #expect(client.autoListen.isOn)
-        #expect(!Self.sentCommands(sender.sentMessages).contains(.startListening(listenID: testListenID)))
-
-        listener.emit(.matched(Self.autoMatch(delta: 0.6)))
-        #expect(client.autoListen.lastMatch == Self.autoMatch(delta: 0.6))
-        #expect(client.autoListen.suggestion == nil)
-
-        listener.emit(.matched(Self.autoMatch(delta: -2.5)))
-        #expect(client.autoListen.suggestion == nil)
-        #expect(Self.sentCommands(sender.sentMessages).last == .autoSync(
-            sessionID: meta.sessionID,
-            trackTime: -2.5,
-            matchDate: Self.autoNow,
-            sha256: try #require(meta.fingerprintSHA),
-            listenID: testListenID
-        ))
-
-        listener.emit(.matched(Self.autoMatch(delta: 0.2)))
-        #expect(client.autoListen.suggestion == nil)
-        #expect(client.autoListen.isOn)
-
-        let phases = Self.reportedCommands(sender.transferredUserInfo).compactMap { command -> ListenUpdate.Phase? in
-            guard case .listenEvent(let update) = command else { return nil }
-            return update.phase
-        }
-        #expect(phases == [.start, .match, .match, .correct, .match])
     }
 
     @Test("Undo sends undoSync, and for two minutes after it a shift up to 10 s is a prompt again")
@@ -1695,67 +1682,6 @@ struct WatchSessionClientTests {
         )
     }
 
-    @Test("a listenUpdate payload updates the phone source")
-    func listenUpdateUpdatesPhone() throws {
-        let (client, _, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        let update = ListenUpdate(listenID: testListenID, source: .phone, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 3))
-        client.handleReceivedMessage(try update.toPropertyList())
-
-        #expect(client.listenPanel.phone == .matched(Self.listenMatch))
-        #expect(client.listenPanel.shownMatch == ListenPanelState.ShownMatch(source: .phone, match: Self.listenMatch))
-        #expect(client.listenPanel.watch.isListening)
-    }
-
-    @Test("a listenUpdate from the watch source or without match fields is ignored")
-    func listenUpdateIgnoresWrongSource() throws {
-        let (client, _, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        let watchUpdate = ListenUpdate(listenID: testListenID, source: .watch, phase: .timeout, listenSeconds: 120)
-        client.handleReceivedMessage(try watchUpdate.toPropertyList())
-        let brokenMatch = ListenUpdate(listenID: testListenID, source: .phone, phase: .match, listenSeconds: 3)
-        client.handleReceivedMessage(try brokenMatch.toPropertyList())
-
-        #expect(client.listenPanel.phone.isListening)
-        #expect(client.listenPanel.shownMatch == nil)
-    }
-
-    @Test("a snapshot message still goes to the snapshot path")
-    func snapshotMessageStillRouted() throws {
-        let (client, _, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let meta = try #require(client.metadata)
-        let snapshot = PlaybackSnapshot(
-            sessionID: meta.sessionID, revision: meta.revision,
-            currentTime: 42, duration: 7200, currentIndex: 0,
-            isPlaying: true, serverDate: Date()
-        )
-
-        client.handleReceivedMessage(try snapshot.toPropertyList())
-
-        #expect(client.lastSnapshot?.currentTime == 42)
-    }
-
-    @Test("cancelListening cancels both listeners and resets the panel")
-    func cancelListeningStopsBoth() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        sender.sentMessages = []
-        client.cancelListening()
-
-        #expect(listener.cancelCount == 1)
-        #expect(client.listenPanel == ListenPanelState())
-        let commands = Self.sentCommands(sender.sentMessages)
-        #expect(commands.contains(.cancelListening(listenID: testListenID)))
-        #expect(Self.reportedCommands(sender.transferredUserInfo).contains(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .cancel, listenSeconds: 1))))
-    }
-
     private static func sessionReply(for client: WatchSessionClient) throws -> [String: Any] {
         let snapshot = PlaybackSnapshot(
             sessionID: try #require(client.metadata?.sessionID),
@@ -1782,532 +1708,4 @@ struct WatchSessionClientTests {
         #expect(Self.sentCommands(sender.sentMessages).isEmpty)
     }
 
-    @Test("applyShownMatch sends applySync and stops the watch listener")
-    func applyShownMatchSendsApplySync() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        let update = ListenUpdate(listenID: testListenID, source: .phone, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 3))
-        client.handleReceivedMessage(try update.toPropertyList())
-        sender.sentMessages = []
-        sender.nextReply = try Self.sessionReply(for: client)
-        client.applyShownMatch()
-        try await Task.sleep(for: .milliseconds(50))
-
-        let commands = Self.sentCommands(sender.sentMessages)
-        let apply = WatchCommand.applySync(
-            sessionID: try #require(client.metadata?.sessionID),
-            trackTime: 612.5,
-            matchDate: Self.listenMatch.matchDate,
-            source: .phone,
-            sha256: Self.listeningSHA,
-            listenID: testListenID
-        )
-        #expect(commands.contains(apply))
-        #expect(!commands.contains(.cancelListening(listenID: testListenID)))
-        #expect(listener.cancelCount == 1)
-        #expect(client.listenPanel.phase == .applied(ListenPanelState.ShownMatch(source: .phone, match: Self.listenMatch)))
-    }
-
-    @Test("applyShownMatch cancels a phone that is still listening before the apply")
-    func applyCancelsListeningPhoneFirst() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        sender.sentMessages = []
-        client.applyShownMatch()
-
-        let commands = Self.sentCommands(sender.sentMessages)
-        let apply = WatchCommand.applySync(
-            sessionID: try #require(client.metadata?.sessionID),
-            trackTime: 612.5,
-            matchDate: Self.listenMatch.matchDate,
-            source: .watch,
-            sha256: Self.listeningSHA,
-            listenID: testListenID
-        )
-        let cancelIndex = try #require(commands.firstIndex(of: .cancelListening(listenID: testListenID)))
-        let applyIndex = try #require(commands.firstIndex(of: apply))
-        #expect(cancelIndex < applyIndex)
-        #expect(listener.cancelCount == 0)
-    }
-
-    @Test("applyShownMatch without a match sends nothing")
-    func applyWithoutMatchSendsNothing() throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        sender.sentMessages = []
-        client.applyShownMatch()
-
-        #expect(sender.sentMessages.isEmpty)
-    }
-
-    @Test("an apply the phone has not answered yet stays on the match card and ignores a second tap")
-    func pendingApplyStaysOnMatch() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        sender.sentMessages = []
-        client.applyShownMatch()
-        client.applyShownMatch()
-
-        let shown = ListenPanelState.ShownMatch(source: .watch, match: Self.listenMatch)
-        #expect(client.listenPanel.applying)
-        #expect(client.listenPanel.phase == .match(shown))
-        let apply = WatchCommand.applySync(
-            sessionID: try #require(client.metadata?.sessionID),
-            trackTime: 612.5,
-            matchDate: Self.listenMatch.matchDate,
-            source: .watch,
-            sha256: Self.listeningSHA,
-            listenID: testListenID
-        )
-        #expect(Self.sentCommands(sender.sentMessages).filter { $0 == apply }.count == 1)
-    }
-
-    @Test("cancelListening after an apply sends nothing and returns the panel to idle")
-    func cancelAfterApplyReturnsToIdle() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        sender.nextReply = try Self.sessionReply(for: client)
-        client.applyShownMatch()
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(client.listenPanel.applied)
-        sender.sentMessages = []
-        client.cancelListening()
-
-        #expect(sender.sentMessages.isEmpty)
-        #expect(client.listenPanel.phase == .idle)
-        #expect(client.listenPanel == ListenPanelState())
-    }
-
-    @Test("without a fingerprint the watch source fails and the phone keeps listening")
-    func startWithoutFingerprintFailsWatch() throws {
-        let (client, sender, dir) = try makeClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        client.makeListenID = { testListenID }
-
-        client.startListening()
-
-        #expect(client.listenPanel.watch == .failed("no fingerprint"))
-        #expect(client.listenPanel.phone.isListening)
-        let failed = WatchCommand.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .failed, listenSeconds: 0, error: "no fingerprint"))
-        #expect(Self.reportedCommands(sender.transferredUserInfo).contains(failed))
-    }
-
-    @Test("an unreachable phone marks the phone source failed")
-    func unreachablePhoneFails() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        sender.nextError = WatchMessageError.notReachable
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(50))
-
-        guard case .failed = client.listenPanel.phone else {
-            Issue.record("phone source is \(client.listenPanel.phone)")
-            return
-        }
-        #expect(client.listenPanel.watch.isListening)
-        #expect(listener.onEvent != nil)
-    }
-
-    @Test("a late send failure from a cancelled attempt leaves the next attempt listening")
-    func lateSendFailureFromOldAttemptIgnored() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        sender.nextError = WatchMessageError.notReachable
-        client.startListening()
-        sender.nextError = nil
-        client.cancelListening()
-        client.makeListenID = { UUID() }
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(50))
-
-        #expect(client.listenPanel.phone.isListening)
-    }
-
-    @Test("a second startListening while listening is ignored")
-    func startWhileListeningIgnored() throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        let count = sender.sentMessages.count
-        client.startListening()
-
-        #expect(sender.sentMessages.count == count)
-    }
-
-    @Test("session end cancels the watch listener and resets the panel")
-    func sessionEndCancelsListening() throws {
-        let (client, _, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        client.handleReceivedApplicationContext(SessionEndedSignal.propertyList())
-
-        #expect(listener.cancelCount == 1)
-        #expect(client.listenPanel == ListenPanelState())
-    }
-
-    @Test("a phone that never reports back times out on the watch")
-    func silentPhoneTimesOut() async throws {
-        let (client, _, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        client.phoneListenTimeout = .milliseconds(20)
-
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(100))
-
-        #expect(client.listenPanel.phone == .timedOut)
-        #expect(client.listenPanel.watch.isListening)
-    }
-
-    @Test("the phone timeout from a cancelled run does not touch the next run")
-    func cancelledRunTimeoutIgnored() async throws {
-        let (client, _, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        client.phoneListenTimeout = .milliseconds(30)
-        client.startListening()
-        client.cancelListening()
-
-        client.phoneListenTimeout = .seconds(10)
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(100))
-
-        #expect(client.listenPanel.phone.isListening)
-    }
-
-    @Test("a late phone cancel from a stopped run does not stop the restarted run")
-    func lateCancelAfterRestartIgnored() throws {
-        let (client, _, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        client.cancelListening()
-        client.startListening()
-        let lateCancel = ListenUpdate(listenID: testListenID, source: .phone, phase: .cancel, listenSeconds: 2)
-        client.handleReceivedMessage(try lateCancel.toPropertyList())
-
-        #expect(client.listenPanel.phone.isListening)
-        let match = ListenUpdate(listenID: testListenID, source: .phone, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 3))
-        client.handleReceivedMessage(try match.toPropertyList())
-        #expect(client.listenPanel.shownMatch == ListenPanelState.ShownMatch(source: .phone, match: Self.listenMatch))
-    }
-
-    @Test("a delayed phone match from a previous attempt is ignored by the restarted one")
-    func staleAttemptMatchIgnored() throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let firstListenID = UUID()
-        let secondListenID = UUID()
-        var listenIDs = [firstListenID, secondListenID]
-        client.makeListenID = { listenIDs.removeFirst() }
-
-        client.startListening()
-        client.cancelListening()
-        client.startListening()
-        let staleMatch = ListenUpdate(listenID: firstListenID, source: .phone, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 3))
-        client.handleReceivedMessage(try staleMatch.toPropertyList())
-
-        #expect(client.listenPanel.shownMatch == nil)
-        #expect(client.listenPanel.phone.isListening)
-        #expect(Self.sentCommands(sender.sentMessages).contains(.startListening(listenID: secondListenID)))
-        let currentMatch = ListenUpdate(listenID: secondListenID, source: .phone, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 3))
-        client.handleReceivedMessage(try currentMatch.toPropertyList())
-        #expect(client.listenPanel.shownMatch == ListenPanelState.ShownMatch(source: .phone, match: Self.listenMatch))
-    }
-
-    @Test("metadata for a different session cancels listening")
-    func sessionSwitchCancelsListening() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        client.handleReceivedApplicationContext(try Self.catalogMeta(fingerprintSHA: nil).toPropertyList())
-
-        #expect(client.listenPanel == ListenPanelState())
-        #expect(Self.sentCommands(sender.sentMessages).contains(.cancelListening(listenID: testListenID)))
-    }
-
-    @Test("a same-session fingerprint replacement cancels listening")
-    func fingerprintReplacementCancelsListening() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let sessionID = try #require(client.metadata?.sessionID)
-
-        client.startListening()
-        client.handleReceivedApplicationContext(try Self.catalogMeta(sessionID: sessionID, fingerprintSHA: "other").toPropertyList())
-
-        #expect(listener.cancelCount == 1)
-        #expect(client.listenPanel == ListenPanelState())
-        #expect(Self.sentCommands(sender.sentMessages).contains(.cancelListening(listenID: testListenID)))
-    }
-
-    @Test("a same-session fingerprint removal cancels listening")
-    func fingerprintRemovalCancelsListening() throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let sessionID = try #require(client.metadata?.sessionID)
-
-        client.startListening()
-        client.handleReceivedApplicationContext(try Self.catalogMeta(sessionID: sessionID, fingerprintSHA: nil).toPropertyList())
-
-        #expect(listener.cancelCount == 1)
-        #expect(client.listenPanel == ListenPanelState())
-        #expect(Self.sentCommands(sender.sentMessages).contains(.cancelListening(listenID: testListenID)))
-    }
-
-    @Test("a same-session context with the same fingerprint keeps listening")
-    func sameFingerprintKeepsListening() throws {
-        let (client, _, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let meta = try #require(client.metadata)
-
-        client.startListening()
-        client.handleReceivedApplicationContext(try meta.toPropertyList())
-
-        #expect(listener.cancelCount == 0)
-        #expect(client.listenPanel.isListening)
-    }
-
-    @Test("the first metadata does not send a cancel to the phone")
-    func firstMetadataSendsNoCancel() throws {
-        let (client, sender, dir) = try makeClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.handleReceivedApplicationContext(try Self.catalogMeta(fingerprintSHA: nil).toPropertyList())
-
-        #expect(!Self.sentCommands(sender.sentMessages).contains(.cancelListening(listenID: testListenID)))
-    }
-
-    @Test("an apply that fails to reach the phone returns to the match card")
-    func failedApplyReturnsToMatch() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        sender.nextError = WatchMessageError.notReachable
-        client.applyShownMatch()
-        try await Task.sleep(for: .milliseconds(50))
-
-        let shown = ListenPanelState.ShownMatch(source: .watch, match: Self.listenMatch)
-        #expect(client.listenPanel.phase == .match(shown))
-    }
-
-    @Test("cancelListening after a failed apply resends the unconfirmed phone cancel")
-    func cancelAfterFailedApplyResendsPhoneCancel() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        sender.nextError = WatchMessageError.notReachable
-        client.applyShownMatch()
-        try await Task.sleep(for: .milliseconds(50))
-        sender.nextError = nil
-        sender.sentMessages = []
-        client.cancelListening()
-
-        #expect(Self.sentCommands(sender.sentMessages) == [.cancelListening(listenID: testListenID)])
-        #expect(client.listenPanel == ListenPanelState())
-    }
-
-    @Test("a phone cancel that fails stays pending and is resent when the phone is reachable again")
-    func failedPhoneCancelRetriedOnReachability() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        sender.nextError = WatchMessageError.notReachable
-        client.cancelListening()
-        try await Task.sleep(for: .milliseconds(50))
-        sender.nextError = nil
-        sender.nextReply = try Self.sessionReply(for: client)
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-        try await Task.sleep(for: .milliseconds(50))
-
-        #expect(Self.sentCommands(sender.sentMessages) == [.cancelListening(listenID: testListenID)])
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-
-        #expect(sender.sentMessages.isEmpty)
-    }
-
-    @Test("a restart whose start fails keeps the older phone cancel pending and cancels the failed attempt too")
-    func failedRestartKeepsPhoneCancelPending() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let firstListenID = UUID()
-        let secondListenID = UUID()
-        var listenIDs = [firstListenID, secondListenID]
-        client.makeListenID = { listenIDs.removeFirst() }
-
-        client.startListening()
-        sender.nextError = WatchMessageError.notReachable
-        client.cancelListening()
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(50))
-        sender.nextError = nil
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-
-        let retried = Self.sentCommands(sender.sentMessages)
-        #expect(retried.count == 2)
-        #expect(retried.contains(.cancelListening(listenID: firstListenID)))
-        #expect(retried.contains(.cancelListening(listenID: secondListenID)))
-        sender.sentMessages = []
-        client.cancelListening()
-
-        #expect(Self.sentCommands(sender.sentMessages).contains(.cancelListening(listenID: firstListenID)))
-    }
-
-    @Test("a restart the phone acknowledges confirms the pending phone cancel")
-    func acknowledgedRestartConfirmsPhoneCancel() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        var listenIDs = [UUID(), UUID()]
-        client.makeListenID = { listenIDs.removeFirst() }
-
-        client.startListening()
-        sender.nextError = WatchMessageError.notReachable
-        client.cancelListening()
-        sender.nextError = nil
-        sender.nextReply = try Self.sessionReply(for: client)
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(50))
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-
-        #expect(sender.sentMessages.isEmpty)
-    }
-
-    @Test("a cancel retry while a restart awaits its reply targets only the older attempt")
-    func cancelRetryDuringRestartTargetsOlderAttempt() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let firstListenID = UUID()
-        let secondListenID = UUID()
-        var listenIDs = [firstListenID, secondListenID]
-        client.makeListenID = { listenIDs.removeFirst() }
-
-        client.startListening()
-        sender.nextError = WatchMessageError.notReachable
-        client.cancelListening()
-        try await Task.sleep(for: .milliseconds(50))
-        sender.nextError = nil
-        sender.holdsReplies = true
-        client.startListening()
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-
-        #expect(Self.sentCommands(sender.sentMessages) == [.cancelListening(listenID: firstListenID)])
-        #expect(client.listenPanel.phone.isListening)
-    }
-
-    @Test("a start that fails to reach the phone keeps a cancel for that attempt pending")
-    func failedStartQueuesPhoneCancel() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        sender.nextError = WatchMessageError.notReachable
-        client.startListening()
-        try await Task.sleep(for: .milliseconds(50))
-
-        #expect(client.listenPanel.phone == .failed(WatchMessageError.notReachable.localizedDescription))
-        #expect(Self.sentCommands(sender.sentMessages).contains(.cancelListening(listenID: testListenID)))
-        sender.nextError = nil
-        sender.nextReply = try Self.sessionReply(for: client)
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-        try await Task.sleep(for: .milliseconds(50))
-
-        #expect(Self.sentCommands(sender.sentMessages) == [.cancelListening(listenID: testListenID)])
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-
-        #expect(sender.sentMessages.isEmpty)
-    }
-
-    @Test("a late reply to an older phone cancel leaves a newer cancel pending")
-    func staleCancelReplyKeepsNewerCancelPending() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let firstListenID = UUID()
-        let secondListenID = UUID()
-        var listenIDs = [firstListenID, secondListenID]
-        client.makeListenID = { listenIDs.removeFirst() }
-
-        client.startListening()
-        sender.holdsReplies = true
-        client.cancelListening()
-        client.startListening()
-        let started = ListenUpdate(listenID: secondListenID, source: .phone, event: ListenEvent(phase: .started, listenSeconds: 0))
-        client.handleReceivedMessage(try started.toPropertyList())
-        sender.holdsReplies = false
-        sender.nextError = WatchMessageError.notReachable
-        client.cancelListening()
-        let staleCancel = try #require(sender.heldReplies.first { Self.sentCommands([$0.message]) == [.cancelListening(listenID: firstListenID)] })
-        staleCancel.reply(try Self.sessionReply(for: client))
-        try await Task.sleep(for: .milliseconds(50))
-        sender.nextError = nil
-        sender.sentMessages = []
-        client.retryPhoneCancelIfNeeded()
-
-        #expect(Self.sentCommands(sender.sentMessages) == [.cancelListening(listenID: secondListenID)])
-    }
-
-    @Test("an apply the phone rejects with an empty snapshot returns to the match card")
-    func applyWithoutPhoneSessionReturnsToMatch() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        sender.nextReply = try PlaybackSnapshot.empty.toPropertyList()
-        client.applyShownMatch()
-        try await Task.sleep(for: .milliseconds(50))
-
-        let shown = ListenPanelState.ShownMatch(source: .watch, match: Self.listenMatch)
-        #expect(client.listenPanel.phase == .match(shown))
-    }
-
-    @Test("an apply acknowledged with another session's snapshot returns to the match card")
-    func applyAckFromOtherSessionReturnsToMatch() async throws {
-        let (client, sender, listener, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.startListening()
-        listener.send(.matched(Self.listenMatch))
-        let otherSession = PlaybackSnapshot(
-            sessionID: UUID(),
-            revision: 1,
-            currentTime: 600,
-            duration: 7200,
-            currentIndex: 0,
-            isPlaying: true,
-            serverDate: Date()
-        )
-        sender.nextReply = try otherSession.toPropertyList()
-        client.applyShownMatch()
-        try await Task.sleep(for: .milliseconds(50))
-
-        let shown = ListenPanelState.ShownMatch(source: .watch, match: Self.listenMatch)
-        #expect(client.listenPanel.phase == .match(shown))
-    }
 }

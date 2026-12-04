@@ -76,13 +76,13 @@ struct ListenView: View {
                 .padding(.top, 2)
             Group {
                 if let last = auto.lastMatch {
-                    let delta = ListenPanelState.delta(match: last, interpolatedPosition: position(at: date), now: date)
-                    Text("last match \(ListenPanelState.offsetText(delta)), \(ListenPanelState.elapsedText(date.timeIntervalSince(last.matchDate))) ago")
+                    let delta = AutoListenState.delta(match: last, interpolatedPosition: position(at: date), now: date)
+                    Text("last match \(AutoListenState.offsetText(delta)), \(AutoListenState.elapsedText(date.timeIntervalSince(last.matchDate))) ago")
                 } else {
                     Text("no match yet")
                 }
                 if let fix = auto.lastFix {
-                    Text("last fix \(ListenPanelState.offsetText(fix.shift)) at \(WatchTransportFormat.elapsedLabel(fix.position))")
+                    Text("last fix \(AutoListenState.offsetText(fix.shift)) at \(WatchTransportFormat.elapsedLabel(fix.position))")
                 }
             }
             .font(.system(size: 13, weight: .medium))
@@ -96,7 +96,7 @@ struct ListenView: View {
     private func correctingBody(_ correction: PlaybackSnapshot.Correction, at date: Date) -> some View {
         let left = max(correction.endsAt.timeIntervalSince(date), 0)
         return VStack(alignment: .leading, spacing: 4) {
-            Text(ListenPanelState.offsetText(correction.shift))
+            Text(AutoListenState.offsetText(correction.shift))
                 .font(.system(size: 40, weight: .semibold, design: .rounded))
                 .foregroundStyle(Tokens.warm)
                 .monospacedDigit()
@@ -117,8 +117,8 @@ struct ListenView: View {
     private func promptView(_ suggestion: FingerprintMatch) -> some View {
         VStack(spacing: 6) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                let delta = ListenPanelState.delta(match: suggestion, interpolatedPosition: client.settledTime, now: context.date)
-                Text(ListenPanelState.offsetText(delta))
+                let delta = AutoListenState.delta(match: suggestion, interpolatedPosition: client.settledTime, now: context.date)
+                Text(AutoListenState.offsetText(delta))
                     .font(.system(size: 40, weight: .semibold, design: .rounded))
                     .foregroundStyle(Tokens.warm)
                     .monospacedDigit()
@@ -208,7 +208,7 @@ struct ListenView: View {
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Tokens.text2)
         } else if let correction = runningCorrection(at: date) {
-            Label(ListenPanelState.offsetText(correction.shift), systemImage: Tokens.Icon.listen)
+            Label(AutoListenState.offsetText(correction.shift), systemImage: Tokens.Icon.listen)
                 .font(.system(size: 21, weight: .semibold, design: .rounded))
                 .foregroundStyle(Tokens.warm)
                 .monospacedDigit()

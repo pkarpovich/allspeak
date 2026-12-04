@@ -1537,7 +1537,6 @@ struct PlaybackCoordinatorTests {
     private struct ListenFixture {
         let coordinator: PlaybackCoordinator
         let log: DiagnosticsLog
-        let harness: ListenHarness
         let fingerprintURL: URL?
         let storage: DocumentsStorage
         let roots: [URL]
@@ -1563,13 +1562,10 @@ struct PlaybackCoordinatorTests {
             fingerprintURL = url
         }
         let (log, diagRoot) = makeTempDiagnostics()
-        let harness = ListenHarness()
         let coordinator = PlaybackCoordinator()
         coordinator.diagnostics = log
         coordinator.routeReader = { ("BluetoothA2DPOutput", "AirPods", Self.listenLatency) }
         coordinator.now = { Self.listenNow }
-        coordinator.makeListener = { url in harness.makeListener(url) }
-        coordinator.sendListenUpdate = { update in harness.updates.append(update) }
         try await coordinator.startSession(
             sessionID: imported.sessionID,
             repository: imported.repo,
@@ -1579,7 +1575,6 @@ struct PlaybackCoordinatorTests {
         return ListenFixture(
             coordinator: coordinator,
             log: log,
-            harness: harness,
             fingerprintURL: fingerprintURL,
             storage: imported.storage,
             roots: [imported.root, diagRoot]
@@ -1622,119 +1617,6 @@ struct PlaybackCoordinatorTests {
         #expect(meta.subtitleSHA == nil)
     }
 
-    @Test("startListening logs start, and a phone match logs trackTime, pos, delta and latency")
-    func startListeningLogsStartAndMatch() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-        fixture.coordinator.controller?.seek(to: 2.0)
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        let listener = try #require(fixture.harness.listeners.first)
-        let fingerprintURL = try #require(fixture.fingerprintURL)
-        #expect(fixture.harness.catalogURLs == [fingerprintURL])
-
-        let matchDate = Self.listenNow.addingTimeInterval(-0.5)
-        listener.emit(.matched(FingerprintMatch(trackTime: 3.0, matchDate: matchDate, chunkStart: 0)), listenSeconds: 12.5)
-
-        let lines = try Self.listenLines(fixture.log)
-        #expect(lines.count == 2)
-        #expect(lines[0]["source"] as? String == "phone")
-        #expect(lines[0]["phase"] as? String == "start")
-        #expect(lines[0]["trackTime"] == nil)
-        #expect(lines[0]["delta"] == nil)
-
-        #expect(lines[1]["source"] as? String == "phone")
-        #expect(lines[1]["phase"] as? String == "match")
-        #expect(lines[1]["trackTime"] as? Double == 3.0)
-        #expect(lines[1]["pos"] as? Double == 2.0)
-        #expect(lines[1]["delta"] as? Double == 1.5)
-        #expect(lines[1]["latency"] as? Double == Self.listenLatency)
-        #expect(lines[1]["listenSec"] as? Double == 12.5)
-        #expect(lines[1]["chunk"] as? Double == 0)
-    }
-
-    @Test("every phone listener event is pushed to the watch as a ListenUpdate")
-    func phoneEventsProduceListenUpdates() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        let listener = try #require(fixture.harness.listeners.first)
-        let matchDate = Self.listenNow.addingTimeInterval(-1)
-        listener.emit(.matched(FingerprintMatch(trackTime: 612.5, matchDate: matchDate, chunkStart: 600)), listenSeconds: 20)
-
-        #expect(fixture.harness.updates == [
-            ListenUpdate(listenID: testListenID, source: .phone, phase: .start, listenSeconds: 0),
-            ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 612.5, matchDate: matchDate, chunkStart: 600, listenSeconds: 20),
-        ])
-        let payload = try #require(fixture.harness.updates.last).toPropertyList()
-        #expect(payload[WirePayloadKey.kind] as? String == WirePayloadKind.listenUpdate.rawValue)
-    }
-
-    @Test("a start for a new attempt while the phone still listens replaces the old listener")
-    func restartWhileListeningReplacesListener() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-        let nextListenID = UUID()
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        fixture.coordinator.startListening(listenID: nextListenID)
-        #expect(fixture.harness.listeners.count == 2)
-        #expect(fixture.harness.listeners.first?.cancelCount == 1)
-        try #require(fixture.harness.listeners.last).emit(.timedOut, listenSeconds: 120)
-
-        #expect(fixture.harness.updates.map(\.phase) == [.start, .cancel, .start, .timeout])
-        #expect(fixture.harness.updates.map(\.listenID) == [testListenID, testListenID, nextListenID, nextListenID])
-    }
-
-    @Test("a terminal phone event frees the listener so the next start creates a new one")
-    func terminalEventAllowsRestart() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        fixture.coordinator.startListening(listenID: testListenID)
-        #expect(fixture.harness.listeners.count == 1)
-
-        try #require(fixture.harness.listeners.first).emit(.timedOut, listenSeconds: 120)
-        fixture.coordinator.startListening(listenID: testListenID)
-        #expect(fixture.harness.listeners.count == 2)
-
-        let phases = try Self.listenLines(fixture.log).map { $0["phase"] as? String }
-        #expect(phases == ["start", "timeout", "start"])
-    }
-
-    @Test("cancelListening cancels the phone listener and logs cancel")
-    func cancelStopsListener() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        fixture.coordinator.apply(.cancelListening(listenID: testListenID))
-        let listener = try #require(fixture.harness.listeners.first)
-        #expect(listener.cancelCount == 1)
-
-        let phases = try Self.listenLines(fixture.log).map { $0["phase"] as? String }
-        #expect(phases == ["start", "cancel"])
-        #expect(fixture.harness.updates.map(\.phase) == [.start, .cancel])
-
-        fixture.coordinator.cancelListening()
-        #expect(listener.cancelCount == 1)
-    }
-
-    @Test("a cancel for an older attempt leaves the current phone listener running")
-    func staleCancelKeepsCurrentListener() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        fixture.coordinator.apply(.cancelListening(listenID: UUID()))
-
-        let listener = try #require(fixture.harness.listeners.first)
-        #expect(listener.cancelCount == 0)
-        #expect(fixture.harness.updates.map(\.phase) == [.start])
-    }
-
     private static func saveListenSidecar(_ fixture: ListenFixture, fingerprintSHA: String?) throws {
         let sessionUUID = try #require(fixture.coordinator.sessionUUID)
         let sidecar = CatalogSidecar(
@@ -1748,140 +1630,6 @@ struct PlaybackCoordinatorTests {
         guard let fingerprintSHA else { return }
         let url = fixture.storage.fingerprintURL(sessionID: sessionUUID, sha256: fingerprintSHA, filename: "film.shazamcatalog")
         try Data([4, 5, 6]).write(to: url)
-    }
-
-    @Test("a refresh that replaces or removes the fingerprint cancels the phone listener")
-    func refreshFingerprintChangeCancelsListener() async throws {
-        for replacement in ["def456", nil] as [String?] {
-            let fixture = try await Self.makeListenFixture(withFingerprint: true)
-            defer { Self.tearDown(fixture) }
-            fixture.coordinator.startListening(listenID: testListenID)
-            let listener = try #require(fixture.harness.listeners.first)
-            try Self.saveListenSidecar(fixture, fingerprintSHA: replacement)
-
-            await fixture.coordinator.refreshIfActive(sessionID: try #require(fixture.coordinator.sessionID))
-
-            #expect(fixture.coordinator.fingerprint?.sha256 == replacement)
-            #expect(listener.cancelCount == 1)
-        }
-    }
-
-    @Test("a refresh that keeps the fingerprint keeps the phone listener")
-    func refreshSameFingerprintKeepsListener() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-        fixture.coordinator.startListening(listenID: testListenID)
-        let listener = try #require(fixture.harness.listeners.first)
-
-        await fixture.coordinator.refreshIfActive(sessionID: try #require(fixture.coordinator.sessionID))
-
-        #expect(fixture.coordinator.fingerprint?.sha256 == "abc123")
-        #expect(listener.cancelCount == 0)
-    }
-
-    @Test("endSession cancels an active phone listener")
-    func endSessionCancelsListener() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.apply(.startListening(listenID: testListenID))
-        let listener = try #require(fixture.harness.listeners.first)
-        let logURL = try #require(fixture.log.currentFileURL)
-        fixture.coordinator.endSession()
-
-        #expect(listener.cancelCount == 1)
-        #expect(fixture.harness.updates.map(\.phase) == [.start, .cancel])
-        let lines = try Self.readJSONLines(logURL).filter { $0["event"] as? String == "listen" }
-        #expect(lines.map { $0["phase"] as? String } == ["start", "cancel"])
-        #expect(lines.last?["source"] as? String == "phone")
-    }
-
-    @Test("a late event from a replaced phone listener is dropped")
-    func lateEventFromReplacedListenerDropped() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-        fixture.harness.keepCallbacks = true
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        let first = try #require(fixture.harness.listeners.first)
-        first.emit(.timedOut, listenSeconds: 120)
-        fixture.coordinator.startListening(listenID: testListenID)
-        #expect(fixture.harness.listeners.count == 2)
-
-        first.emit(.matched(FingerprintMatch(trackTime: 3, matchDate: Self.listenNow, chunkStart: 0)), listenSeconds: 121)
-
-        #expect(fixture.harness.updates.map(\.phase) == [.start, .timeout, .start])
-        let phases = try Self.listenLines(fixture.log).map { $0["phase"] as? String }
-        #expect(phases == ["start", "timeout", "start"])
-    }
-
-    @Test("startListening without a fingerprint logs failed and tells the watch")
-    func startWithoutFingerprintFails() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: false)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.startListening(listenID: testListenID)
-
-        #expect(fixture.harness.listeners.isEmpty)
-        let lines = try Self.listenLines(fixture.log)
-        #expect(lines.count == 1)
-        #expect(lines.first?["source"] as? String == "phone")
-        #expect(lines.first?["phase"] as? String == "failed")
-        #expect(lines.first?["error"] as? String == "no fingerprint")
-        #expect(fixture.harness.updates == [
-            ListenUpdate(listenID: testListenID, source: .phone, phase: .failed, listenSeconds: 0, error: "no fingerprint"),
-        ])
-    }
-
-    @Test("startListening in the background fails at once without touching the audio session")
-    func startListeningInBackgroundFails() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-        fixture.coordinator.noteAppState(foreground: false)
-
-        fixture.coordinator.startListening(listenID: testListenID)
-
-        #expect(fixture.harness.listeners.isEmpty)
-        #expect(fixture.harness.updates == [
-            ListenUpdate(listenID: testListenID, source: .phone, phase: .failed, listenSeconds: 0, error: "in background"),
-        ])
-        let failed = try #require(try Self.listenLines(fixture.log).last)
-        #expect(failed["phase"] as? String == "failed")
-        #expect(failed["error"] as? String == "in background")
-
-        fixture.coordinator.noteAppState(foreground: true)
-        fixture.coordinator.startListening(listenID: UUID())
-        #expect(fixture.harness.listeners.count == 1)
-    }
-
-    @Test("startListening without a session tells the watch it failed")
-    func startWithoutSessionFails() {
-        let harness = ListenHarness()
-        let coordinator = PlaybackCoordinator()
-        coordinator.makeListener = { url in harness.makeListener(url) }
-        coordinator.sendListenUpdate = { update in harness.updates.append(update) }
-
-        coordinator.startListening(listenID: testListenID)
-
-        #expect(harness.listeners.isEmpty)
-        #expect(harness.updates == [
-            ListenUpdate(listenID: testListenID, source: .phone, phase: .failed, listenSeconds: 0, error: "no session"),
-        ])
-    }
-
-    @Test("a startListening command from the watch without a session tells the watch it failed")
-    func startCommandWithoutSessionFails() {
-        let harness = ListenHarness()
-        let coordinator = PlaybackCoordinator()
-        coordinator.makeListener = { url in harness.makeListener(url) }
-        coordinator.sendListenUpdate = { update in harness.updates.append(update) }
-
-        coordinator.apply(.startListening(listenID: testListenID))
-
-        #expect(harness.listeners.isEmpty)
-        #expect(harness.updates == [
-            ListenUpdate(listenID: testListenID, source: .phone, phase: .failed, listenSeconds: 0, error: "no session"),
-        ])
     }
 
     @Test("applySync seeks to trackTime + elapsed + latency, logs apply then a sync seek, and resumes a paused player")
@@ -1916,18 +1664,48 @@ struct PlaybackCoordinatorTests {
         #expect(seek["from"] as? Double == 0)
     }
 
-    @Test("an apply is logged under the listen id the watch sent, not the phone's last listen")
+    @Test("an apply is logged under the listen id the watch sent")
     func applySyncLogsSentListenID() async throws {
         let fixture = try await Self.makeListenFixture(withFingerprint: true)
         defer { Self.tearDown(fixture) }
         let sentListenID = UUID(uuidString: "A81D0000-0000-4000-8000-000000000001")!
         let sessionID = try #require(fixture.coordinator.sessionUUID)
-        fixture.coordinator.startListening(listenID: testListenID)
 
         fixture.coordinator.apply(.applySync(sessionID: sessionID, trackTime: 1.0, matchDate: Self.listenNow, source: .watch, sha256: "abc123", listenID: sentListenID))
 
         let apply = try #require(try Self.listenLines(fixture.log).last { $0["phase"] as? String == "apply" })
         #expect(apply["listenID"] as? String == sentListenID.uuidString)
+    }
+
+    @Test("watch listen events are logged with the watch source")
+    func watchListenEventsLogged() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.controller?.seek(to: 1.0)
+
+        let matchDate = Self.listenNow.addingTimeInterval(-2)
+        fixture.coordinator.apply(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .start, listenSeconds: 0)))
+        fixture.coordinator.apply(.listenEvent(ListenUpdate(
+            listenID: testListenID,
+            source: .watch,
+            phase: .match,
+            trackTime: 1.5,
+            matchDate: matchDate,
+            chunkStart: 600,
+            listenSeconds: 8
+        )))
+        fixture.coordinator.apply(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .interrupted, listenSeconds: 9)))
+        fixture.coordinator.noteWatchListenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .failed, listenSeconds: 1, error: "mic permission"))
+
+        let lines = try Self.listenLines(fixture.log)
+        #expect(lines.map { $0["source"] as? String } == ["watch", "watch", "watch", "watch"])
+        #expect(lines.map { $0["phase"] as? String } == ["start", "match", "interrupted", "failed"])
+        #expect(lines[1]["trackTime"] as? Double == 1.5)
+        #expect(lines[1]["pos"] as? Double == 1.0)
+        #expect(lines[1]["delta"] as? Double == 2.5)
+        #expect(lines[1]["chunk"] as? Double == 600)
+        #expect(lines[1]["listenSec"] as? Double == 8)
+        #expect(lines[3]["error"] as? String == "mic permission")
     }
 
     @Test("applySync on a playing player does not log another play")
@@ -2046,21 +1824,6 @@ struct PlaybackCoordinatorTests {
         #expect(!fixture.coordinator.undoSync(sessionID: sessionID))
         #expect(controller.rate == 1)
         #expect(try Self.correctionLines(fixture.log).isEmpty)
-    }
-
-    @Test("applySync cancels an active phone listener before seeking")
-    func applySyncCancelsListener() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-
-        fixture.coordinator.startListening(listenID: testListenID)
-        let listener = try #require(fixture.harness.listeners.first)
-        let sessionID = try #require(fixture.coordinator.sessionUUID)
-        fixture.coordinator.apply(.applySync(sessionID: sessionID, trackTime: 1.0, matchDate: Self.listenNow, source: .watch, sha256: "abc123"))
-
-        #expect(listener.cancelCount == 1)
-        let records = try Self.readTransportLines(try #require(fixture.log.currentFileURL))
-        #expect(records.map { $0["phase"] as? String ?? $0["event"] as? String } == ["start", "cancel", "apply", "seek", "play"])
     }
 
     @Test("applySync with zero latency targets trackTime + elapsed")
@@ -2187,39 +1950,6 @@ struct PlaybackCoordinatorTests {
         #expect(line["pos"] as? Double == 1.0)
     }
 
-    @Test("watch listen events are logged with the watch source and not echoed back")
-    func watchListenEventsLogged() async throws {
-        let fixture = try await Self.makeListenFixture(withFingerprint: true)
-        defer { Self.tearDown(fixture) }
-        fixture.coordinator.controller?.seek(to: 1.0)
-
-        let matchDate = Self.listenNow.addingTimeInterval(-2)
-        fixture.coordinator.apply(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .start, listenSeconds: 0)))
-        fixture.coordinator.apply(.listenEvent(ListenUpdate(
-            listenID: testListenID,
-            source: .watch,
-            phase: .match,
-            trackTime: 1.5,
-            matchDate: matchDate,
-            chunkStart: 600,
-            listenSeconds: 8
-        )))
-        fixture.coordinator.apply(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .interrupted, listenSeconds: 9)))
-        fixture.coordinator.noteWatchListenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .failed, listenSeconds: 1, error: "mic permission"))
-
-        let lines = try Self.listenLines(fixture.log)
-        #expect(lines.map { $0["source"] as? String } == ["watch", "watch", "watch", "watch"])
-        #expect(lines.map { $0["phase"] as? String } == ["start", "match", "interrupted", "failed"])
-        #expect(lines[1]["trackTime"] as? Double == 1.5)
-        #expect(lines[1]["pos"] as? Double == 1.0)
-        #expect(lines[1]["delta"] as? Double == 2.5)
-        #expect(lines[1]["chunk"] as? Double == 600)
-        #expect(lines[1]["listenSec"] as? Double == 8)
-        #expect(lines[3]["error"] as? String == "mic permission")
-        #expect(fixture.harness.listeners.isEmpty)
-        #expect(fixture.harness.updates.isEmpty)
-    }
-
     @Test("a watch no-match event logs the compute time of its window")
     func watchEventLogsCompute() async throws {
         let fixture = try await Self.makeListenFixture(withFingerprint: true)
@@ -2344,50 +2074,6 @@ struct PlaybackCoordinatorTests {
         #expect(lines[1]["rxDelay"] as? Double == 55)
         #expect(lines[2]["listenSec"] as? Double == 5)
         #expect(lines[2]["rxDelay"] as? Double == 55)
-    }
-}
-
-@MainActor
-private final class FakeCinemaListener: CinemaListening {
-    private(set) var cancelCount = 0
-    var keepsCallback = false
-    private var onEvent: (@MainActor (ListenEvent) -> Void)?
-
-    func start(onEvent: @escaping @MainActor (ListenEvent) -> Void) {
-        self.onEvent = onEvent
-        onEvent(ListenEvent(phase: .started, listenSeconds: 0))
-    }
-
-    func cancel() {
-        cancelCount += 1
-        emit(.cancelled, listenSeconds: 4)
-    }
-
-    func emit(_ phase: ListenEvent.Phase, listenSeconds: Double) {
-        let onEvent = onEvent
-        switch phase {
-        case .started, .noMatch:
-            break
-        case .matched, .timedOut, .cancelled, .interrupted, .failed:
-            if !keepsCallback { self.onEvent = nil }
-        }
-        onEvent?(ListenEvent(phase: phase, listenSeconds: listenSeconds))
-    }
-}
-
-@MainActor
-private final class ListenHarness {
-    private(set) var listeners: [FakeCinemaListener] = []
-    private(set) var catalogURLs: [URL] = []
-    var updates: [ListenUpdate] = []
-    var keepCallbacks = false
-
-    func makeListener(_ url: URL) -> any CinemaListening {
-        let listener = FakeCinemaListener()
-        listener.keepsCallback = keepCallbacks
-        listeners.append(listener)
-        catalogURLs.append(url)
-        return listener
     }
 }
 

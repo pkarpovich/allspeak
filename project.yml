@@ -85,7 +85,7 @@ targets:
       - path: Allspeak/Catalog/CatalogConfig.swift
       - path: Allspeak/Catalog/CatalogModels.swift
       - path: Allspeak/Models/SRTParser.swift
-      - path: Allspeak/Watch/ListenPanelState.swift
+      - path: Allspeak/Watch/AutoListenState.swift
       - path: Allspeak/Watch/ListenTelemetry.swift
       - path: Allspeak/Watch/ListenActionIntent.swift
       - path: Allspeak/Watch/StreamListening.swift

@@ -489,168 +489,6 @@ struct WatchSessionHostTests {
         #expect(metadata.fingerprintSHA == "abcdef0123")
     }
 
-    @Test("sendListenUpdate pushes a listenUpdate payload only when reachable")
-    func sendListenUpdateRespectsReachability() throws {
-        let host = WatchSessionHost(coordinator: PlaybackCoordinator())
-        let update = ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000), chunkStart: 600, listenSeconds: 9)
-        var sends: [[String: Any]] = []
-
-        host.sendListenUpdate(update, isReachable: false) { sends.append($0) }
-        #expect(sends.isEmpty)
-
-        host.sendListenUpdate(update, isReachable: true) { sends.append($0) }
-        #expect(sends.count == 1)
-        let payload = try #require(sends.first)
-        #expect(try ListenUpdate(propertyList: payload) == update)
-    }
-
-    @Test("the latest update held back while unreachable is sent once the watch is reachable again")
-    func pendingListenUpdateResentOnReachable() throws {
-        let host = WatchSessionHost(coordinator: PlaybackCoordinator())
-        let started = ListenUpdate(listenID: testListenID, source: .phone, phase: .start, listenSeconds: 0)
-        let matched = ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000), chunkStart: 600, listenSeconds: 9)
-        var sends: [[String: Any]] = []
-
-        host.sendListenUpdate(started, isReachable: false) { sends.append($0) }
-        host.sendListenUpdate(matched, isReachable: false) { sends.append($0) }
-        host.resendPendingListenUpdate(isReachable: false) { sends.append($0) }
-        #expect(sends.isEmpty)
-
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-        #expect(sends.count == 1)
-        #expect(try ListenUpdate(propertyList: try #require(sends.first)) == matched)
-
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-        #expect(sends.count == 1)
-    }
-
-    @Test("a delivered update clears the held one and session end drops it")
-    func pendingListenUpdateClearedBySendAndSessionEnd() {
-        let host = WatchSessionHost(coordinator: PlaybackCoordinator())
-        let update = ListenUpdate(listenID: testListenID, source: .phone, phase: .timeout, listenSeconds: 120)
-        var sends: [[String: Any]] = []
-
-        host.sendListenUpdate(update, isReachable: false) { sends.append($0) }
-        host.sendListenUpdate(update, isReachable: true) { sends.append($0) }
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-        #expect(sends.count == 1)
-
-        host.sendListenUpdate(update, isReachable: false) { sends.append($0) }
-        host.broadcastSessionEnded()
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-        #expect(sends.count == 1)
-    }
-
-    @Test("an update whose send failed is held and resent once the watch is reachable again")
-    func failedListenUpdateResentOnReachable() throws {
-        let host = WatchSessionHost(coordinator: PlaybackCoordinator())
-        let matched = ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000), chunkStart: 600, listenSeconds: 9)
-        var sends: [[String: Any]] = []
-
-        host.sendListenUpdate(matched, isReachable: true) { sends.append($0) }
-        host.listenSendFailed(matched)
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-
-        #expect(sends.count == 2)
-        #expect(try ListenUpdate(propertyList: try #require(sends.last)) == matched)
-    }
-
-    @Test("a failed send is not held once a newer update has been sent")
-    func failedStaleListenUpdateDropped() {
-        let host = WatchSessionHost(coordinator: PlaybackCoordinator())
-        let started = ListenUpdate(listenID: testListenID, source: .phone, phase: .start, listenSeconds: 0)
-        let matched = ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000), chunkStart: 600, listenSeconds: 9)
-        var sends: [[String: Any]] = []
-
-        host.sendListenUpdate(started, isReachable: true) { sends.append($0) }
-        host.sendListenUpdate(matched, isReachable: true) { sends.append($0) }
-        host.listenSendFailed(started)
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-
-        #expect(sends.count == 2)
-    }
-
-    @Test("a failed send after session end is not held")
-    func failedListenUpdateAfterSessionEndDropped() {
-        let host = WatchSessionHost(coordinator: PlaybackCoordinator())
-        let update = ListenUpdate(listenID: testListenID, source: .phone, phase: .timeout, listenSeconds: 120)
-        var sends: [[String: Any]] = []
-
-        host.sendListenUpdate(update, isReachable: true) { sends.append($0) }
-        host.broadcastSessionEnded()
-        host.listenSendFailed(update)
-        host.resendPendingListenUpdate(isReachable: true) { sends.append($0) }
-
-        #expect(sends.count == 1)
-    }
-
-    @Test("dispatch routes startListening, cancelListening and applySync to the coordinator")
-    func dispatchRoutesListenCommands() async throws {
-        let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
-        defer {
-            fixture.coordinator.endSession()
-            try? FileManager.default.removeItem(at: fixture.root)
-        }
-        let listener = HostFakeListener()
-        var catalogURLs: [URL] = []
-        var updates: [ListenUpdate] = []
-        fixture.coordinator.makeListener = { url in
-            catalogURLs.append(url)
-            return listener
-        }
-        fixture.coordinator.sendListenUpdate = { updates.append($0) }
-        fixture.coordinator.routeReader = { ("Speaker", "Speaker", 0) }
-        let now = Date(timeIntervalSince1970: 1_780_000_000)
-        fixture.coordinator.now = { now }
-
-        _ = await fixture.host.dispatch(.startListening(listenID: testListenID))
-        #expect(listener.startCount == 1)
-        #expect(catalogURLs.map(\.lastPathComponent) == ["fingerprint-abcdef0123-film.shazamcatalog"])
-        #expect(updates.map(\.phase) == [.start])
-
-        _ = await fixture.host.dispatch(.cancelListening(listenID: testListenID))
-        #expect(listener.cancelCount == 1)
-        #expect(updates.map(\.phase) == [.start, .cancel])
-
-        let snapshot = await fixture.host.dispatch(.applySync(
-            sessionID: fixture.sessionUUID,
-            trackTime: 1.0,
-            matchDate: now.addingTimeInterval(-1),
-            source: .phone,
-            sha256: Self.fingerprintSHA.lowercased()
-        ))
-        #expect(snapshot.isPlaying)
-        #expect(snapshot.currentTime >= 1.99)
-        #expect(snapshot.currentTime < 3.0)
-    }
-
-    @Test("received commands run one at a time in arrival order and each gets its reply")
-    func receivedCommandsRunInOrder() async throws {
-        let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
-        defer {
-            fixture.coordinator.endSession()
-            try? FileManager.default.removeItem(at: fixture.root)
-        }
-        let listener = HostFakeListener()
-        var updates: [ListenUpdate] = []
-        fixture.coordinator.makeListener = { _ in listener }
-        fixture.coordinator.sendListenUpdate = { updates.append($0) }
-
-        let (replies, continuation) = AsyncStream<Bool>.makeStream()
-        fixture.host.receive(.startListening(listenID: testListenID)) { continuation.yield((try? PlaybackSnapshot(propertyList: $0)) != nil) }
-        fixture.host.receive(.cancelListening(listenID: testListenID)) { continuation.yield((try? PlaybackSnapshot(propertyList: $0)) != nil) }
-        var received: [Bool] = []
-        for await reply in replies {
-            received.append(reply)
-            if received.count == 2 { break }
-        }
-
-        #expect(received == [true, true])
-        #expect(listener.startCount == 1)
-        #expect(listener.cancelCount == 1)
-        #expect(updates.map(\.phase) == [.start, .cancel])
-    }
-
     @Test("dispatch(.applySync) for another fingerprint replies with the empty snapshot and does not seek")
     func dispatchApplySyncRejectsOtherFingerprint() async throws {
         let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
@@ -718,24 +556,6 @@ struct WatchSessionHostTests {
         let snapshot = await host.dispatch(.requestSession)
 
         #expect(snapshot == .empty)
-    }
-
-    @Test("dispatch(.listenEvent) logs the watch phase without starting a phone listener")
-    func dispatchListenEventDoesNotStartListener() async throws {
-        let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
-        defer {
-            fixture.coordinator.endSession()
-            try? FileManager.default.removeItem(at: fixture.root)
-        }
-        let listener = HostFakeListener()
-        fixture.coordinator.makeListener = { _ in listener }
-        var updates: [ListenUpdate] = []
-        fixture.coordinator.sendListenUpdate = { updates.append($0) }
-
-        _ = await fixture.host.dispatch(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .start, listenSeconds: 0)))
-
-        #expect(listener.startCount == 0)
-        #expect(updates.isEmpty)
     }
 
     @Test("a command delivered through transferUserInfo reaches the coordinator")
@@ -923,25 +743,56 @@ struct WatchSessionHostTests {
         #expect(files.cancelled == ["aa11"])
     }
 
-}
+    @Test("dispatch routes applySync, autoSync and undoSync to the coordinator")
+    func dispatchRoutesSyncCommands() async throws {
+        let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
+        defer {
+            fixture.coordinator.endSession()
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        fixture.coordinator.routeReader = { ("Speaker", "Speaker", 0) }
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        fixture.coordinator.now = { now }
+        let sha = Self.fingerprintSHA.lowercased()
 
-@MainActor
-private final class HostFakeListener: CinemaListening {
-    private(set) var startCount = 0
-    private(set) var cancelCount = 0
-    private var onEvent: (@MainActor (ListenEvent) -> Void)?
+        let applied = await fixture.host.dispatch(.applySync(
+            sessionID: fixture.sessionUUID,
+            trackTime: 1.0,
+            matchDate: now.addingTimeInterval(-1),
+            source: .phone,
+            sha256: sha
+        ))
+        #expect(applied.isPlaying)
+        #expect(applied.currentTime >= 1.99)
+        #expect(applied.currentTime < 3.0)
 
-    func start(onEvent: @escaping @MainActor (ListenEvent) -> Void) {
-        startCount += 1
-        self.onEvent = onEvent
-        onEvent(ListenEvent(phase: .started, listenSeconds: 0))
+        let corrected = await fixture.host.dispatch(.autoSync(sessionID: fixture.sessionUUID, trackTime: 4.0, matchDate: now, sha256: sha, listenID: testListenID))
+        #expect(corrected.correction?.rate == 1.2)
+
+        let undone = await fixture.host.dispatch(.undoSync(sessionID: fixture.sessionUUID))
+        #expect(undone != .empty)
+        #expect(undone.correction == nil)
+        #expect(await fixture.host.dispatch(.undoSync(sessionID: fixture.sessionUUID)) == .empty)
     }
 
-    func cancel() {
-        cancelCount += 1
-        let onEvent = onEvent
-        self.onEvent = nil
-        onEvent?(ListenEvent(phase: .cancelled, listenSeconds: 1))
+    @Test("received commands run one at a time in arrival order and each gets its reply")
+    func receivedCommandsRunInOrder() async throws {
+        let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
+        defer {
+            fixture.coordinator.endSession()
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+
+        let (replies, continuation) = AsyncStream<Bool>.makeStream()
+        fixture.host.receive(.play) { continuation.yield((try? PlaybackSnapshot(propertyList: $0))?.isPlaying ?? false) }
+        fixture.host.receive(.pause) { continuation.yield((try? PlaybackSnapshot(propertyList: $0))?.isPlaying ?? true) }
+        var received: [Bool] = []
+        for await reply in replies {
+            received.append(reply)
+            if received.count == 2 { break }
+        }
+
+        #expect(received == [true, false])
     }
 }
 

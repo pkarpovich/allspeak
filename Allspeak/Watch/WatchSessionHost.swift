@@ -10,8 +10,6 @@ final class WatchSessionHost: NSObject {
     private let broadcastGate: SnapshotBroadcastGate
     private let fileSender: WatchFileSender
     private var session: WCSession?
-    private var pendingListenUpdate: ListenUpdate?
-    private var latestListenUpdate: ListenUpdate?
     private let incomingCommands: AsyncStream<IncomingCommand>.Continuation
 
     init(
@@ -95,8 +93,6 @@ final class WatchSessionHost: NSObject {
     }
 
     func broadcastSessionEnded() {
-        pendingListenUpdate = nil
-        latestListenUpdate = nil
         guard let session, session.activationState == .activated else { return }
         try? session.updateApplicationContext(SessionEndedSignal.propertyList())
     }
@@ -199,46 +195,6 @@ final class WatchSessionHost: NSObject {
         send(payload)
         broadcastGate.recordBroadcast(now: now)
     }
-
-    func sendListenUpdate(_ update: ListenUpdate) {
-        sendListenUpdate(update, isReachable: isReachable, send: listenPayloadSender(for: update))
-    }
-
-    func sendListenUpdate(
-        _ update: ListenUpdate,
-        isReachable: Bool,
-        send: ([String: Any]) -> Void
-    ) {
-        latestListenUpdate = update
-        guard isReachable else {
-            pendingListenUpdate = update
-            return
-        }
-        pendingListenUpdate = nil
-        guard let payload = try? update.toPropertyList() else { return }
-        send(payload)
-    }
-
-    func listenSendFailed(_ update: ListenUpdate) {
-        guard update == latestListenUpdate else { return }
-        pendingListenUpdate = update
-    }
-
-    func resendPendingListenUpdate(isReachable: Bool, send: ([String: Any]) -> Void) {
-        guard let pendingListenUpdate else { return }
-        sendListenUpdate(pendingListenUpdate, isReachable: isReachable, send: send)
-    }
-
-    private func listenPayloadSender(for update: ListenUpdate) -> ([String: Any]) -> Void {
-        { [weak self] payload in
-            guard let self, let session, session.activationState == .activated else { return }
-            session.sendMessage(payload, replyHandler: nil) { [weak self] _ in
-                Task { @MainActor in
-                    self?.listenSendFailed(update)
-                }
-            }
-        }
-    }
 }
 
 extension WatchSessionHost: WCSessionDelegate {
@@ -271,8 +227,6 @@ extension WatchSessionHost: WCSessionDelegate {
             } else {
                 self.broadcastSessionEnded()
             }
-            guard let pending = self.pendingListenUpdate else { return }
-            self.resendPendingListenUpdate(isReachable: reachable, send: self.listenPayloadSender(for: pending))
         }
     }
 
