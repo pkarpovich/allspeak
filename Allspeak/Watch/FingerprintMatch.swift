@@ -88,6 +88,13 @@ struct ListenEvent: Equatable, Sendable {
         case cancelled
         case interrupted
         case failed(String)
+
+        var isAttempt: Bool {
+            switch self {
+            case .matched, .noMatch: true
+            case .started, .timedOut, .cancelled, .interrupted, .failed: false
+            }
+        }
     }
 
     let phase: Phase

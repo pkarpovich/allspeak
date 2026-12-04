@@ -511,6 +511,13 @@ final class WatchSessionClient: NSObject {
     private func handleAutoListenEvent(_ event: ListenEvent, listenID: UUID) {
         guard autoListenID == listenID else { return }
         probeSessionIfDue()
+        // The film is over once the dub has passed its last line: there is
+        // nothing left to sync, and a session left open after the screening kept
+        // the watch recording all night.
+        if event.phase.isAttempt, let lastLine = cues.last, interpolatedTime > lastLine.end {
+            stopAutoListen()
+            return
+        }
         var event = event
         if case .matched(let match) = event.phase {
             event = ListenEvent(phase: .matched(match.nearest(to: settledTime, now: now())), listenSeconds: event.listenSeconds, compute: event.compute)

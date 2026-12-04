@@ -1683,6 +1683,32 @@ struct WatchSessionClientTests {
         #expect(client.autoListen.suggestion == Self.autoMatch(delta: 11.8))
     }
 
+    @Test("listen all film stops on its own once the position has passed the last subtitle line")
+    func autoListenStopsAfterLastLine() throws {
+        let (client, _, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        client.cues = [Subtitle(index: 1, start: 100, end: 102, text: "first"), Subtitle(index: 2, start: 10_140, end: 10_147.75, text: "last")]
+        func position(_ seconds: Double) {
+            client.lastSnapshot = PlaybackSnapshot(
+                sessionID: meta.sessionID, revision: meta.revision, currentTime: seconds, duration: 10_452, currentIndex: 0,
+                isPlaying: false, serverDate: Date()
+            )
+        }
+
+        client.startAutoListen()
+        position(10_147)
+        listener.emit(.noMatch)
+        #expect(client.autoListen.isOn)
+        #expect(listener.cancelCount == 0)
+
+        position(10_148)
+        listener.emit(.noMatch)
+        #expect(listener.cancelCount == 1)
+        #expect(!client.autoListen.isOn)
+        #expect(!client.autoListen.resumesOnActivation)
+    }
+
     @Test("stopping listen all film cancels the listener and resets the state")
     func autoListenStop() throws {
         let (client, sender, listener, dir) = try makeAutoClient()

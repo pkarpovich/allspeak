@@ -124,7 +124,7 @@ Only the watch listens: the phone's listener, its microphone permission and the 
 
 The waveform circle between the ±3 s buttons on the watch transport screen
 (gold while on, tap again to stop) keeps the watch listener recording until
-`Stop`, a ShazamKit error, an audio interruption or the session ending. While it runs the watch sends `requestSession` every 5 minutes, so a listen left on after the phone app died stops within 5 minutes: `sendMessage` starts the phone app, and it answers that it has no session. A paused session does not stop the listen. A listen that ended on its own
+`Stop`, a ShazamKit error, an audio interruption or the session ending. It also stops on its own once the position has passed the end of the last subtitle line: the film is over, and a session left open after a screening kept the watch recording all night (You Can See Everything, 2026-12-01). While it runs the watch sends `requestSession` every 5 minutes, so a listen left on after the phone app died stops within 5 minutes: `sendMessage` starts the phone app, and it answers that it has no session. A paused session does not stop the listen. A listen that ended on its own
 (interruption, error) starts again the next time the app becomes active; only
 `Stop` and a session change end it for good. Every match is reported as a watch `listen` event of one
 `listenID`, and every attempt without a match (one per 3 s of audio) as a `nomatch` event, so the
