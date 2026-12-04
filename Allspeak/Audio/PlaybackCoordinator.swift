@@ -441,6 +441,8 @@ final class PlaybackCoordinator {
         }
 
         if let selectedTrack, previousActiveTrackID != selectedTrack.trackID {
+            cancelCorrection()
+            lastCorrection = nil
             let capturedTime = controller.livePosition
             let wasPlaying = controller.isPlaying
             let cues = controller.subtitles
@@ -930,6 +932,7 @@ final class PlaybackCoordinator {
 
     private func cancelCorrection() {
         guard let controller, let correction else { return }
+        lastCorrection = lastCorrection?.stopped(at: now())
         stopCorrection()
         diagnostics.log(.correction(phase: .cancel, shift: correction.shift, rate: 1, pos: controller.livePosition, listenID: correctionListenID))
     }

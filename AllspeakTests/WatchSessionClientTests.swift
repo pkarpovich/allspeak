@@ -1373,6 +1373,84 @@ struct WatchSessionClientTests {
         #expect(Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
     }
 
+    @Test("newer metadata than the snapshot drops the snapshot's correction from the position")
+    func newerMetadataDropsCorrection() throws {
+        let (client, _, _, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        let snapshotDate = Date().addingTimeInterval(-20)
+        client.lastSnapshot = PlaybackSnapshot(
+            sessionID: meta.sessionID, revision: meta.revision, currentTime: 100, duration: 7200, currentIndex: 0,
+            isPlaying: true, serverDate: snapshotDate,
+            correction: PlaybackSnapshot.Correction(shift: 3, startedAt: snapshotDate)
+        )
+        #expect(client.runningCorrection != nil)
+
+        client.metadata = SessionMetadata(
+            sessionID: meta.sessionID, revision: meta.revision, title: meta.title, duration: 7200, cueCount: meta.cueCount,
+            isPlaying: true, currentTime: 50, tracks: meta.tracks, activeTrackID: meta.activeTrackID, serverDate: Date().addingTimeInterval(-10),
+            fingerprintSHA: meta.fingerprintSHA, catalogID: meta.catalogID, subtitleSHA: meta.subtitleSHA
+        )
+
+        #expect(client.runningCorrection == nil)
+        #expect(abs(client.interpolatedTime - 60) < 0.5)
+    }
+
+    @Test("a match during a running correction takes the candidate nearest to where the correction will end")
+    func nearestCandidateUsesSettledPosition() throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        client.lastSnapshot = PlaybackSnapshot(
+            sessionID: meta.sessionID, revision: meta.revision, currentTime: 100, duration: 7200, currentIndex: 0,
+            isPlaying: false, serverDate: Date(),
+            correction: PlaybackSnapshot.Correction(shift: 5, startedAt: Self.autoNow)
+        )
+
+        client.startAutoListen()
+        listener.emit(.matched(FingerprintMatch(
+            trackTime: 102.5, matchDate: Self.autoNow, chunkStart: 90,
+            alternatives: [FingerprintMatch.Alternative(trackTime: 105, chunkStart: 95)]
+        )))
+
+        let reported = Self.watchListenUpdates(sender)
+        #expect(reported.map(\.phase) == [.match])
+        #expect(reported.first?.trackTime == 105)
+        #expect(!Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
+    }
+
+    @Test("an Undo that does not reach the phone keeps the last fix so it can be tried again")
+    func failedUndoKeepsLastFix() async throws {
+        let (client, sender, _, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        client.startAutoListen()
+        let fix = AutoListenState.Fix(shift: 2, position: 600)
+        client.autoListen.lastFix = fix
+        sender.nextError = WatchMessageError.notReachable
+
+        client.undoAutoSync()
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(client.autoListen.lastFix == fix)
+    }
+
+    @Test("a listen all film that restarts after an interruption keeps the pause after an Undo")
+    func restartKeepsUndoPause() throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        sender.holdsReplies = true
+        client.startAutoListen()
+        client.undoAutoSync()
+        let pausedUntil = try #require(client.autoListen.correctionsPausedUntil)
+
+        listener.send(.interrupted, seconds: 30)
+        #expect(client.autoListen.correctionsPausedUntil == pausedUntil)
+        client.resumeAutoListen()
+
+        #expect(client.autoListen.isOn)
+        #expect(client.autoListen.correctionsPausedUntil == pausedUntil)
+    }
+
     @Test("a match during a running correction is measured against where the correction will end")
     func autoListenMeasuresAgainstSettledPosition() throws {
         let (client, sender, listener, dir) = try makeAutoClient()

@@ -34,7 +34,7 @@ struct ListenView: View {
     }
 
     private func runningCorrection(at date: Date) -> PlaybackSnapshot.Correction? {
-        guard let correction = client.lastSnapshot?.correction, correction.endsAt > date else { return nil }
+        guard let correction = client.runningCorrection, correction.endsAt > date else { return nil }
         return correction
     }
 
@@ -252,6 +252,6 @@ struct ListenView: View {
         guard let anchor = WatchSessionClient.progressAnchor(snapshot: client.lastSnapshot, metadata: client.metadata) else {
             return client.metadata?.currentTime ?? 0
         }
-        return WatchSessionClient.interpolatedTime(anchor: anchor, now: date, correction: client.lastSnapshot?.correction)
+        return WatchSessionClient.interpolatedTime(anchor: anchor, now: date, correction: client.runningCorrection)
     }
 }

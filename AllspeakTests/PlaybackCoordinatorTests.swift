@@ -1265,6 +1265,45 @@ struct PlaybackCoordinatorTests {
         #expect(abs(pos - 2.5) < 0.2)
     }
 
+    @Test("a refresh that changes the active track stops a running correction")
+    func refreshTrackChangeStopsCorrection() async throws {
+        let fixture = try await Self.makeMultiTrackFixture()
+        let (log, diagRoot) = Self.makeTempDiagnostics()
+        defer {
+            fixture.coordinator.endSession()
+            fixture.coordinator.diagnostics = .shared
+            fixture.coordinator.now = { Date() }
+            try? FileManager.default.removeItem(at: fixture.root)
+            try? FileManager.default.removeItem(at: diagRoot)
+        }
+        fixture.coordinator.diagnostics = log
+        log.begin(filmTitle: "Movie")
+        let sidecar = CatalogSidecar(
+            serverID: UUID(),
+            revision: 2,
+            subtitle: .init(filename: "subs.srt", sha256: "srt-sha"),
+            tracks: [],
+            fingerprint: .init(filename: "film.shazamcatalog", sha256: "abc123")
+        )
+        try sidecar.save(to: fixture.storage.sessionDir(for: fixture.sessionUUID))
+        try Data([1, 2, 3]).write(to: fixture.storage.fingerprintURL(sessionID: fixture.sessionUUID, sha256: "abc123", filename: "film.shazamcatalog"))
+        await fixture.coordinator.refreshIfActive(sessionID: fixture.sessionID)
+        fixture.coordinator.play()
+        #expect(fixture.coordinator.autoSync(sessionID: fixture.sessionUUID, trackTime: 3, matchDate: Date(), sha256: "abc123", listenID: nil))
+
+        try await fixture.repo.setActiveTrack(sessionID: fixture.sessionID, trackID: fixture.track2UUID)
+        await fixture.coordinator.refreshIfActive(sessionID: fixture.sessionID)
+
+        #expect(fixture.coordinator.activeTrackID == fixture.track2UUID)
+        #expect(fixture.coordinator.correction == nil)
+        #expect(try #require(fixture.coordinator.controller).rate == 1)
+        #expect(!fixture.coordinator.undoSync(sessionID: fixture.sessionUUID))
+        let phases = try Self.readJSONLines(try #require(log.currentFileURL))
+            .filter { $0["event"] as? String == "correction" }
+            .map { $0["phase"] as? String }
+        #expect(phases == ["start", "cancel"])
+    }
+
     @Test("a failed track switch logs no track event")
     func failedSwitchTrackLogsNothing() async throws {
         let fixture = try await Self.makeMultiTrackFixture()
@@ -1811,6 +1850,30 @@ struct PlaybackCoordinatorTests {
         let time = try #require(seek["time"] as? Double)
         #expect(abs(from - 1 - time) < 0.01)
         #expect(!fixture.coordinator.undoSync(sessionID: sessionID))
+    }
+
+    @Test("Undo after a pause takes back only the part the correction applied before the pause")
+    func undoAfterPauseRevertsAppliedPartOnly() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.seek(to: 2)
+        fixture.coordinator.play()
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.now = { Self.listenNow.addingTimeInterval(5) }
+        fixture.coordinator.pause()
+        fixture.coordinator.play()
+        fixture.coordinator.now = { Self.listenNow.addingTimeInterval(30) }
+
+        #expect(fixture.coordinator.undoSync(sessionID: sessionID))
+
+        let records = try Self.readTransportLines(try #require(fixture.log.currentFileURL))
+        let undo = try #require(records.first { $0["event"] as? String == "correction" && $0["phase"] as? String == "undo" })
+        #expect(undo["shift"] as? Double == -1)
+        let seek = try #require(records.last { $0["event"] as? String == "seek" })
+        let from = try #require(seek["from"] as? Double)
+        let time = try #require(seek["time"] as? Double)
+        #expect(abs(from - 1 - time) < 0.01)
     }
 
     @Test("autoSync on a paused player and Undo with nothing to undo are refused")

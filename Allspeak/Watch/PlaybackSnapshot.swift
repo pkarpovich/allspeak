@@ -31,6 +31,12 @@ struct PlaybackSnapshot: Sendable, Equatable, Codable {
         func remaining(at now: Date) -> Double {
             shift - applied(at: now)
         }
+
+        // A correction stopped early, as if it had been asked for only the part
+        // it applied, so an Undo later takes back that part and no more.
+        func stopped(at now: Date) -> Correction {
+            Correction(shift: applied(at: now), rate: rate, endsAt: now)
+        }
     }
 
     let sessionID: UUID

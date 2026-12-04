@@ -132,7 +132,7 @@ final class WatchSessionClient: NSObject {
     var interpolatedTime: TimeInterval {
         _ = interpolationTick
         if let anchor = Self.progressAnchor(snapshot: lastSnapshot, metadata: metadata) {
-            return Self.interpolatedTime(anchor: anchor, now: Date(), correction: lastSnapshot?.correction)
+            return Self.interpolatedTime(anchor: anchor, now: Date(), correction: runningCorrection)
         }
         guard let metadata else { return 0 }
         let upper = metadata.duration > 0 ? metadata.duration : metadata.currentTime
@@ -374,7 +374,12 @@ final class WatchSessionClient: NSObject {
               let url = fingerprintURL, let makeContinuousListener else { return }
         let listenID = makeListenID()
         autoListenID = listenID
-        autoListen = AutoListenState(isOn: true, startedAt: now())
+        autoListen = AutoListenState(
+            isOn: true,
+            startedAt: now(),
+            correctionsPausedUntil: autoListen.correctionsPausedUntil,
+            lastFix: autoListen.lastFix
+        )
         lastSessionProbe = now()
         let listener = makeContinuousListener(url)
         autoListener = listener
@@ -426,7 +431,16 @@ final class WatchSessionClient: NSObject {
     // match is compared with that, so it does not ask again for the rest of the
     // shift the phone is already correcting.
     var settledTime: TimeInterval {
-        interpolatedTime + (lastSnapshot?.correction?.remaining(at: now()) ?? 0)
+        interpolatedTime + (runningCorrection?.remaining(at: now()) ?? 0)
+    }
+
+    // The correction a snapshot carries holds only while that snapshot is the
+    // position anchor: newer metadata comes after a pause, seek or track switch,
+    // and each of those cancels the correction on the phone.
+    var runningCorrection: PlaybackSnapshot.Correction? {
+        guard let snapshot = lastSnapshot, let correction = snapshot.correction else { return nil }
+        if let metadataDate = metadata?.serverDate, metadataDate > snapshot.serverDate { return nil }
+        return correction
     }
 
     private func correct(_ match: FingerprintMatch, delta: Double) {
@@ -460,10 +474,11 @@ final class WatchSessionClient: NSObject {
             report(.listenEvent(ListenUpdate(listenID: listenID, source: .watch, phase: .undo, listenSeconds: listenSeconds, eventDate: date)))
         }
         autoListen.correctionsPausedUntil = now().addingTimeInterval(AutoListenState.undoPause)
-        autoListen.lastFix = nil
         awaitsApplyAnswer = true
-        sendCommand(.undoSync(sessionID: sessionID), snapshotReplyHandler: { [weak self] _ in
+        sendCommand(.undoSync(sessionID: sessionID), snapshotReplyHandler: { [weak self] snapshot in
             self?.awaitsApplyAnswer = false
+            guard snapshot?.sessionID == sessionID else { return }
+            self?.autoListen.lastFix = nil
         }, errorHandler: { [weak self] _ in
             Task { @MainActor in
                 self?.awaitsApplyAnswer = false
@@ -499,7 +514,7 @@ final class WatchSessionClient: NSObject {
         probeSessionIfDue()
         var event = event
         if case .matched(let match) = event.phase {
-            event = ListenEvent(phase: .matched(match.nearest(to: interpolatedTime, now: now())), listenSeconds: event.listenSeconds, compute: event.compute)
+            event = ListenEvent(phase: .matched(match.nearest(to: settledTime, now: now())), listenSeconds: event.listenSeconds, compute: event.compute)
         }
         var update = ListenUpdate(listenID: listenID, source: .watch, event: event)
         update.eventDate = now()
@@ -527,9 +542,12 @@ final class WatchSessionClient: NSObject {
         case .timedOut, .cancelled, .interrupted, .failed:
             autoListener = nil
             autoListenID = nil
+            let resumes = event.phase != .cancelled
             autoListen = AutoListenState(
                 error: AutoListenState.errorText(event.phase),
-                resumesOnActivation: event.phase != .cancelled
+                resumesOnActivation: resumes,
+                correctionsPausedUntil: resumes ? autoListen.correctionsPausedUntil : nil,
+                lastFix: resumes ? autoListen.lastFix : nil
             )
             guard let samples = telemetry?.end() else { return }
             report(.watchSamples(samples))
