@@ -177,6 +177,18 @@ struct AutoListenState: Equatable, Sendable {
     static let confirmThreshold = 3.0
     static let confirmTolerance = 2.0
     static let confirmWindow: TimeInterval = 30
+    // Auto-sync corrects a shift up to this size on its own. A bigger one is
+    // almost always repeated audio in the film (+42 s on Wild Horse Nine) or the
+    // first sync after the ads, so it stays a prompt.
+    static let autoSyncLimit = 10.0
+    // After an Undo the next false matches tend to come from the same place: on
+    // Wild Horse Nine the false series lasted 82 s. Shifts are prompts meanwhile.
+    static let undoPause: TimeInterval = 120
+
+    struct Fix: Equatable, Sendable {
+        let shift: Double
+        let position: Double
+    }
 
     var isOn = false
     var startedAt: Date?
@@ -185,6 +197,8 @@ struct AutoListenState: Equatable, Sendable {
     var pending: FingerprintMatch?
     var error: String?
     var resumesOnActivation = false
+    var correctionsPausedUntil: Date?
+    var lastFix: Fix?
 
     mutating func receive(_ match: FingerprintMatch, delta: Double) {
         lastMatch = match
@@ -202,6 +216,12 @@ struct AutoListenState: Equatable, Sendable {
             suggestion = nil
             pending = match
         }
+    }
+
+    func correctsOnItsOwn(delta: Double, now: Date) -> Bool {
+        guard abs(delta) <= Self.autoSyncLimit else { return false }
+        guard let correctionsPausedUntil else { return true }
+        return now >= correctionsPausedUntil
     }
 
     static func agrees(_ earlier: FingerprintMatch, _ later: FingerprintMatch) -> Bool {

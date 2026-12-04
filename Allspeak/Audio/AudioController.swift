@@ -26,6 +26,10 @@ final class AudioController {
         player?.isPlaying ?? false
     }
 
+    var rate: Float {
+        player?.rate ?? 1
+    }
+
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var displayLink: CADisplayLink?
     @ObservationIgnored private var tickerProxy: TickerProxy?
@@ -49,6 +53,7 @@ final class AudioController {
 
     func load(audio: URL, subtitles: [Subtitle], title: String, trackLabel: String? = nil) throws {
         let player = try AVAudioPlayer(contentsOf: audio)
+        player.enableRate = true
         player.prepareToPlay()
         let delegateProxy = PlayerDelegateProxy { [weak self] in
             self?.playerDidFinish()
@@ -117,6 +122,10 @@ final class AudioController {
         updateIndexIfNeeded()
         publishNowPlayingTime()
         onStateChange?()
+    }
+
+    func setRate(_ rate: Float) {
+        player?.rate = rate
     }
 
     func skip(by seconds: TimeInterval) {

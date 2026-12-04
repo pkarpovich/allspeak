@@ -80,6 +80,10 @@ final class PlaybackCoordinator {
         #endif
     }
     var now: () -> Date = { Date() }
+    private(set) var correction: PlaybackSnapshot.Correction?
+    private var lastCorrection: PlaybackSnapshot.Correction?
+    private var correctionListenID: UUID?
+    private var correctionEnd: Task<Void, Never>?
     private var listener: (any CinemaListening)?
     private var listenID = UUID()
 
@@ -550,6 +554,8 @@ final class PlaybackCoordinator {
             throw SwitchError.noActiveSession
         }
 
+        cancelCorrection()
+        lastCorrection = nil
         let capturedTime = controller.livePosition
         let wasPlaying = controller.isPlaying
         let cues = controller.subtitles
@@ -606,6 +612,7 @@ final class PlaybackCoordinator {
 
     func endSession() {
         cancelListening()
+        cancelCorrection()
         loadGeneration += 1
         monitor?.stop()
         monitor = nil
@@ -656,7 +663,8 @@ final class PlaybackCoordinator {
             isPlaying: controller.isPlaying,
             serverDate: Date(),
             activeTrackID: activeTrackID,
-            volume: systemVolumeReader()
+            volume: systemVolumeReader(),
+            correction: correction
         )
     }
 
@@ -720,6 +728,7 @@ final class PlaybackCoordinator {
 
     func pause() {
         guard let controller else { return }
+        cancelCorrection()
         controller.pause()
         diagnostics.log(.pause(pos: controller.livePosition))
     }
@@ -735,6 +744,8 @@ final class PlaybackCoordinator {
 
     func skip(by seconds: TimeInterval, source: DiagnosticsEvent.Source = .phone) {
         guard let controller else { return }
+        cancelCorrection()
+        lastCorrection = nil
         let from = controller.livePosition
         controller.skip(by: seconds)
         diagnostics.log(.skip(seconds: seconds, source: source, from: from, to: controller.currentTime))
@@ -742,6 +753,8 @@ final class PlaybackCoordinator {
 
     func seek(to time: TimeInterval, source: DiagnosticsEvent.Source = .phone) {
         guard let controller else { return }
+        cancelCorrection()
+        lastCorrection = nil
         let from = controller.livePosition
         let cue = controller.subtitles.firstIndex { abs($0.start - time) <= 0.001 }
         controller.seek(to: time)
@@ -798,6 +811,10 @@ final class PlaybackCoordinator {
             noteWatchListenEvent(update)
         case .applySync(let sessionID, let trackTime, let matchDate, let source, let sha256, let listenID):
             applySync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, source: source, sha256: sha256, listenID: listenID)
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
+            autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID)
+        case .undoSync(let sessionID):
+            undoSync(sessionID: sessionID)
         case .watchDownload(let event):
             noteWatchDownload(event)
         case .watchSamples(let telemetry):
@@ -920,6 +937,65 @@ final class PlaybackCoordinator {
         return true
     }
 
+    // Moves the dub to the matched position by playing it at 1.2x or 0.8x until
+    // the shift is made up, so no speech is skipped or repeated. A new match
+    // replaces the rest of a running correction.
+    @discardableResult
+    func autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?) -> Bool {
+        guard let controller, controller.isPlaying, sessionUUID == sessionID, fingerprint?.sha256 == sha256 else { return false }
+        let now = self.now()
+        let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: routeReader().latency)
+        let pos = controller.livePosition
+        let next = PlaybackSnapshot.Correction(shift: target - pos, startedAt: now)
+        let phase: DiagnosticsEvent.CorrectionPhase = correction == nil ? .start : .replace
+        correctionEnd?.cancel()
+        correction = next
+        lastCorrection = next
+        correctionListenID = listenID
+        controller.setRate(Float(next.rate))
+        diagnostics.log(.correction(phase: phase, shift: next.shift, rate: next.rate, pos: pos, listenID: listenID))
+        correctionEnd = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(next.duration))
+            guard !Task.isCancelled else { return }
+            self?.finishCorrection()
+        }
+        return true
+    }
+
+    func finishCorrection() {
+        guard let controller, let correction else { return }
+        controller.setRate(1)
+        self.correction = nil
+        correctionEnd = nil
+        diagnostics.log(.correction(phase: .done, shift: correction.shift, rate: 1, pos: controller.livePosition, listenID: correctionListenID))
+    }
+
+    // Undo puts the dub where it would be without the last correction, with a
+    // jump: a false shift must go away at once, not over another few seconds.
+    @discardableResult
+    func undoSync(sessionID: UUID) -> Bool {
+        guard let controller, sessionUUID == sessionID, let last = lastCorrection else { return false }
+        let applied = last.applied(at: now())
+        stopCorrection()
+        let pos = controller.livePosition
+        diagnostics.log(.correction(phase: .undo, shift: -applied, rate: 1, pos: pos, listenID: correctionListenID))
+        seek(to: pos - applied, source: .sync)
+        return true
+    }
+
+    private func cancelCorrection() {
+        guard let controller, let correction else { return }
+        stopCorrection()
+        diagnostics.log(.correction(phase: .cancel, shift: correction.shift, rate: 1, pos: controller.livePosition, listenID: correctionListenID))
+    }
+
+    private func stopCorrection() {
+        correctionEnd?.cancel()
+        correctionEnd = nil
+        correction = nil
+        controller?.setRate(1)
+    }
+
     private func handlePhoneListenEvent(_ event: ListenEvent) {
         switch event.phase {
         case .started, .noMatch:
@@ -968,6 +1044,8 @@ final class PlaybackCoordinator {
         case .failed: return .failed
         case .prompt: return .prompt
         case .dismiss: return .dismiss
+        case .correct: return .correct
+        case .undo: return .undo
         }
     }
 

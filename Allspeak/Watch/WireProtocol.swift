@@ -145,6 +145,8 @@ enum WatchCommand: Codable, Equatable, Sendable {
     case requestSession
     case listenEvent(ListenUpdate)
     case applySync(sessionID: UUID, trackTime: Double, matchDate: Date, source: ListenSource, sha256: String, listenID: UUID? = nil)
+    case autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?)
+    case undoSync(sessionID: UUID)
     case watchDownload(WatchDownloadEvent)
     case requestFile(kind: WatchDownloadEvent.Kind, sha256: String)
     case watchSamples(WatchListenTelemetry)
@@ -185,6 +187,8 @@ enum WatchCommand: Codable, Equatable, Sendable {
         case requestSession
         case listenEvent
         case applySync
+        case autoSync
+        case undoSync
         case watchDownload
         case requestFile
         case watchSamples
@@ -233,6 +237,16 @@ enum WatchCommand: Codable, Equatable, Sendable {
             try container.encode(source, forKey: .source)
             try container.encode(sha256, forKey: .sha256)
             try container.encodeIfPresent(listenID, forKey: .listenID)
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
+            try container.encode(Kind.autoSync, forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+            try container.encode(trackTime, forKey: .trackTime)
+            try container.encode(matchDate, forKey: .matchDate)
+            try container.encode(sha256, forKey: .sha256)
+            try container.encodeIfPresent(listenID, forKey: .listenID)
+        case .undoSync(let sessionID):
+            try container.encode(Kind.undoSync, forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
         case .watchDownload(let event):
             try container.encode(Kind.watchDownload, forKey: .kind)
             try container.encode(event, forKey: .download)
@@ -290,6 +304,16 @@ enum WatchCommand: Codable, Equatable, Sendable {
                 sha256: try container.decode(String.self, forKey: .sha256),
                 listenID: try container.decodeIfPresent(UUID.self, forKey: .listenID)
             )
+        case .autoSync:
+            self = .autoSync(
+                sessionID: try container.decode(UUID.self, forKey: .sessionID),
+                trackTime: try container.decode(Double.self, forKey: .trackTime),
+                matchDate: try container.decode(Date.self, forKey: .matchDate),
+                sha256: try container.decode(String.self, forKey: .sha256),
+                listenID: try container.decodeIfPresent(UUID.self, forKey: .listenID)
+            )
+        case .undoSync:
+            self = .undoSync(sessionID: try container.decode(UUID.self, forKey: .sessionID))
         case .watchDownload:
             self = .watchDownload(try container.decode(WatchDownloadEvent.self, forKey: .download))
         case .requestFile:
@@ -501,6 +525,8 @@ struct ListenUpdate: Codable, Equatable, Sendable {
         case failed
         case prompt
         case dismiss
+        case correct
+        case undo
     }
 
     let listenID: UUID
@@ -599,7 +625,7 @@ struct ListenUpdate: Codable, Equatable, Sendable {
             phase = .interrupted
         case .failed:
             phase = .failed(error ?? "")
-        case .prompt, .dismiss:
+        case .prompt, .dismiss, .correct, .undo:
             return nil
         }
         return ListenEvent(phase: phase, listenSeconds: listenSeconds)

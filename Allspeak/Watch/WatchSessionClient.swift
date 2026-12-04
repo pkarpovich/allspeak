@@ -141,7 +141,7 @@ final class WatchSessionClient: NSObject {
     var interpolatedTime: TimeInterval {
         _ = interpolationTick
         if let anchor = Self.progressAnchor(snapshot: lastSnapshot, metadata: metadata) {
-            return Self.interpolatedTime(anchor: anchor, now: Date())
+            return Self.interpolatedTime(anchor: anchor, now: Date(), correction: lastSnapshot?.correction)
         }
         guard let metadata else { return 0 }
         let upper = metadata.duration > 0 ? metadata.duration : metadata.currentTime
@@ -179,9 +179,12 @@ final class WatchSessionClient: NSObject {
         }
     }
 
-    static func interpolatedTime(anchor: ProgressAnchor, now: Date) -> TimeInterval {
+    // A running correction plays the dub faster or slower than the clock, so the
+    // position also gains what the correction applied since the anchor.
+    static func interpolatedTime(anchor: ProgressAnchor, now: Date, correction: PlaybackSnapshot.Correction? = nil) -> TimeInterval {
+        let gained = correction.map { $0.applied(at: now) - $0.applied(at: anchor.serverDate) } ?? 0
         let raw: TimeInterval = anchor.isPlaying
-            ? anchor.currentTime + now.timeIntervalSince(anchor.serverDate)
+            ? anchor.currentTime + now.timeIntervalSince(anchor.serverDate) + gained
             : anchor.currentTime
         let upper = anchor.duration > 0 ? anchor.duration : raw
         return min(max(raw, 0), upper)
@@ -389,15 +392,8 @@ final class WatchSessionClient: NSObject {
     func performListenAction() {
         if autoListen.isOn {
             applyAutoSuggestion()
-            return
-        }
-        switch listenPanel.phase {
-        case .match:
-            applyShownMatch()
-        case .idle:
-            startListening()
-        case .listening, .applied:
-            break
+        } else {
+            startAutoListen()
         }
     }
 
@@ -571,6 +567,55 @@ final class WatchSessionClient: NSObject {
         })
     }
 
+    // Where the dub will be once a running correction has made up its shift: a
+    // match is compared with that, so it does not ask again for the rest of the
+    // shift the phone is already correcting.
+    var settledTime: TimeInterval {
+        interpolatedTime + (lastSnapshot?.correction?.remaining(at: now()) ?? 0)
+    }
+
+    private func correct(_ match: FingerprintMatch, delta: Double) {
+        guard let sessionID = metadata?.sessionID, let sha256 = metadata?.fingerprintSHA else { return }
+        reportSuggestion(.correct, match)
+        let position = settledTime
+        awaitsApplyAnswer = true
+        sendCommand(.autoSync(
+            sessionID: sessionID,
+            trackTime: match.trackTime,
+            matchDate: match.matchDate,
+            sha256: sha256,
+            listenID: autoListenID
+        ), snapshotReplyHandler: { [weak self] snapshot in
+            guard let self else { return }
+            self.awaitsApplyAnswer = false
+            guard snapshot?.correction != nil else { return }
+            self.autoListen.lastFix = AutoListenState.Fix(shift: delta, position: position)
+        }, errorHandler: { [weak self] _ in
+            Task { @MainActor in
+                self?.awaitsApplyAnswer = false
+            }
+        })
+    }
+
+    func undoAutoSync() {
+        guard let sessionID = metadata?.sessionID else { return }
+        if let listenID = autoListenID {
+            let date = now()
+            let listenSeconds = autoListen.startedAt.map { date.timeIntervalSince($0) } ?? 0
+            report(.listenEvent(ListenUpdate(listenID: listenID, source: .watch, phase: .undo, listenSeconds: listenSeconds, eventDate: date)))
+        }
+        autoListen.correctionsPausedUntil = now().addingTimeInterval(AutoListenState.undoPause)
+        autoListen.lastFix = nil
+        awaitsApplyAnswer = true
+        sendCommand(.undoSync(sessionID: sessionID), snapshotReplyHandler: { [weak self] _ in
+            self?.awaitsApplyAnswer = false
+        }, errorHandler: { [weak self] _ in
+            Task { @MainActor in
+                self?.awaitsApplyAnswer = false
+            }
+        })
+    }
+
     func dismissAutoSuggestion() {
         if let match = autoListen.suggestion {
             reportSuggestion(.dismiss, match)
@@ -589,7 +634,7 @@ final class WatchSessionClient: NSObject {
             matchDate: match.matchDate,
             chunkStart: match.chunkStart,
             listenSeconds: autoListen.startedAt.map { date.timeIntervalSince($0) } ?? 0,
-            watchDelta: ListenPanelState.delta(match: match, interpolatedPosition: interpolatedTime, now: date),
+            watchDelta: ListenPanelState.delta(match: match, interpolatedPosition: settledTime, now: date),
             eventDate: date
         )))
     }
@@ -604,7 +649,7 @@ final class WatchSessionClient: NSObject {
         var update = ListenUpdate(listenID: listenID, source: .watch, event: event)
         update.eventDate = now()
         if case .matched(let match) = event.phase {
-            let delta = ListenPanelState.delta(match: match, interpolatedPosition: interpolatedTime, now: now())
+            let delta = ListenPanelState.delta(match: match, interpolatedPosition: settledTime, now: now())
             update.watchDelta = delta
             report(.listenEvent(update))
             // Until the phone answers an apply the watch still has the old position,
@@ -612,7 +657,10 @@ final class WatchSessionClient: NSObject {
             guard !awaitsApplyAnswer else { return }
             let hadSuggestion = autoListen.suggestion != nil
             autoListen.receive(match, delta: delta)
-            if !hadSuggestion, let suggestion = autoListen.suggestion {
+            if let suggestion = autoListen.suggestion, autoListen.correctsOnItsOwn(delta: delta, now: now()) {
+                autoListen.suggestion = nil
+                correct(suggestion, delta: delta)
+            } else if !hadSuggestion, let suggestion = autoListen.suggestion {
                 reportSuggestion(.prompt, suggestion)
             }
             return

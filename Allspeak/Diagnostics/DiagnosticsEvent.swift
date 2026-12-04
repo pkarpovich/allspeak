@@ -45,6 +45,16 @@ enum DiagnosticsEvent: Sendable {
         case apply
         case prompt
         case dismiss
+        case correct
+        case undo
+    }
+
+    enum CorrectionPhase: String, Sendable {
+        case start
+        case replace
+        case done
+        case cancel
+        case undo
     }
 
     struct Listen: Sendable {
@@ -88,6 +98,7 @@ enum DiagnosticsEvent: Sendable {
     case watchAborted(listenID: UUID, listenSec: Double?, rxDelay: Double)
     case watchState(kind: String, state: String, pos: Double?, rxDelay: Double)
     case mark(source: ListenSource, pos: Double, watchPos: Double?, rxDelay: Double?)
+    case correction(phase: CorrectionPhase, shift: Double, rate: Double, pos: Double, listenID: UUID?)
 
     var name: String {
         switch self {
@@ -111,6 +122,7 @@ enum DiagnosticsEvent: Sendable {
         case .watchAborted: return "watchAborted"
         case .watchState: return "watchState"
         case .mark: return "mark"
+        case .correction: return "correction"
         }
     }
 
@@ -244,6 +256,12 @@ enum DiagnosticsEvent: Sendable {
             builder.addPosition("pos", pos)
             builder.addPosition("watchPos", watchPos)
             builder.addPosition("rxDelay", rxDelay)
+        case let .correction(phase, shift, rate, pos, listenID):
+            builder.add("phase", phase.rawValue)
+            builder.addPosition("shift", shift)
+            builder.add("rate", rate)
+            builder.addPosition("pos", pos)
+            builder.add("listenID", listenID?.uuidString)
         }
         return builder.line()
     }

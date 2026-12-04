@@ -1943,6 +1943,111 @@ struct PlaybackCoordinatorTests {
         #expect(records.map { $0["event"] as? String } == ["play", "listen", "seek"])
     }
 
+    private static func correctionLines(_ log: DiagnosticsLog) throws -> [[String: Any]] {
+        try readJSONLines(try #require(log.currentFileURL)).filter { $0["event"] as? String == "correction" }
+    }
+
+    @Test("autoSync plays the dub at 1.2x until the shift is made up, then back at 1x, and logs both ends")
+    func autoSyncCorrectsBySpeed() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        let started = fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3.0, matchDate: Self.listenNow.addingTimeInterval(-0.5), sha256: "abc123", listenID: testListenID)
+
+        #expect(started)
+        #expect(controller.rate == 1.2)
+        let correction = try #require(fixture.coordinator.currentSnapshot().correction)
+        #expect(abs(correction.shift - 3.7) < 0.05)
+        #expect(correction.rate == 1.2)
+        #expect(correction.endsAt == Self.listenNow.addingTimeInterval(correction.shift / 0.2))
+
+        fixture.coordinator.finishCorrection()
+        #expect(controller.rate == 1)
+        #expect(fixture.coordinator.currentSnapshot().correction == nil)
+        let lines = try Self.correctionLines(fixture.log)
+        #expect(lines.map { $0["phase"] as? String } == ["start", "done"])
+        #expect(lines.first?["rate"] as? Double == 1.2)
+        #expect(lines.first?["listenID"] as? String == testListenID.uuidString)
+        #expect(abs((lines.first?["shift"] as? Double ?? 0) - 3.7) < 0.05)
+    }
+
+    @Test("a backward shift plays the dub at 0.8x, and a new autoSync replaces the running correction")
+    func autoSyncBackwardAndReplace() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.seek(to: 3)
+        fixture.coordinator.play()
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 1, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        #expect(abs(controller.rate - 0.8) < 0.001)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4.5, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        #expect(controller.rate == 1.2)
+
+        #expect(try Self.correctionLines(fixture.log).map { $0["phase"] as? String } == ["start", "replace"])
+    }
+
+    @Test("pausing stops a running correction at 1x and logs a cancel")
+    func pauseCancelsCorrection() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+
+        fixture.coordinator.pause()
+
+        #expect(controller.rate == 1)
+        #expect(fixture.coordinator.currentSnapshot().correction == nil)
+        #expect(try Self.correctionLines(fixture.log).map { $0["phase"] as? String } == ["start", "cancel"])
+    }
+
+    @Test("Undo jumps back by what the correction applied so far and logs the undo before the sync seek")
+    func undoRevertsAppliedPart() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.seek(to: 2)
+        fixture.coordinator.play()
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.now = { Self.listenNow.addingTimeInterval(5) }
+
+        #expect(fixture.coordinator.undoSync(sessionID: sessionID))
+
+        #expect(controller.rate == 1)
+        let records = try Self.readTransportLines(try #require(fixture.log.currentFileURL)).filter {
+            ["correction", "seek"].contains($0["event"] as? String)
+        }
+        #expect(records.map { ($0["phase"] as? String) ?? ($0["source"] as? String) } == ["phone", "start", "undo", "sync"])
+        let undo = try #require(records.first { $0["phase"] as? String == "undo" })
+        #expect(undo["shift"] as? Double == -1)
+        let seek = try #require(records.last)
+        #expect(seek["source"] as? String == "sync")
+        let from = try #require(seek["from"] as? Double)
+        let time = try #require(seek["time"] as? Double)
+        #expect(abs(from - 1 - time) < 0.01)
+        #expect(!fixture.coordinator.undoSync(sessionID: sessionID))
+    }
+
+    @Test("autoSync on a paused player and Undo with nothing to undo are refused")
+    func autoSyncRefusals() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: nil))
+        #expect(!fixture.coordinator.undoSync(sessionID: sessionID))
+        #expect(controller.rate == 1)
+        #expect(try Self.correctionLines(fixture.log).isEmpty)
+    }
+
     @Test("applySync cancels an active phone listener before seeking")
     func applySyncCancelsListener() async throws {
         let fixture = try await Self.makeListenFixture(withFingerprint: true)

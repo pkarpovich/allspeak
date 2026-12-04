@@ -1323,10 +1323,11 @@ struct WatchSessionClientTests {
         #expect(client.metadata != nil)
     }
 
-    @Test("listen all film keeps listening across matches and only suggests a shift over 1 s")
-    func autoListenSuggestsLargeShifts() throws {
+    @Test("listen all film keeps listening and sends a shift between 1 and 10 s to the phone as a correction, with no prompt")
+    func autoListenCorrectsSmallShifts() throws {
         let (client, sender, listener, dir) = try makeAutoClient()
         defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
 
         client.startAutoListen()
         #expect(client.autoListen.isOn)
@@ -1337,7 +1338,14 @@ struct WatchSessionClientTests {
         #expect(client.autoListen.suggestion == nil)
 
         listener.emit(.matched(Self.autoMatch(delta: -2.5)))
-        #expect(client.autoListen.suggestion == Self.autoMatch(delta: -2.5))
+        #expect(client.autoListen.suggestion == nil)
+        #expect(Self.sentCommands(sender.sentMessages).last == .autoSync(
+            sessionID: meta.sessionID,
+            trackTime: -2.5,
+            matchDate: Self.autoNow,
+            sha256: try #require(meta.fingerprintSHA),
+            listenID: testListenID
+        ))
 
         listener.emit(.matched(Self.autoMatch(delta: 0.2)))
         #expect(client.autoListen.suggestion == nil)
@@ -1347,7 +1355,53 @@ struct WatchSessionClientTests {
             guard case .listenEvent(let update) = command else { return nil }
             return update.phase
         }
-        #expect(phases == [.start, .match, .match, .prompt, .match])
+        #expect(phases == [.start, .match, .match, .correct, .match])
+    }
+
+    @Test("Undo sends undoSync, and for two minutes after it a shift up to 10 s is a prompt again")
+    func undoPausesCorrections() async throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        let clock = Clock()
+        client.now = { clock.date }
+        sender.nextError = WatchMessageError.notReachable
+
+        client.startAutoListen()
+        client.undoAutoSync()
+        #expect(Self.sentCommands(sender.sentMessages).last == .undoSync(sessionID: meta.sessionID))
+        #expect(client.autoListen.correctionsPausedUntil == clock.date.addingTimeInterval(120))
+        #expect(Self.watchListenUpdates(sender).map(\.phase) == [.undo])
+
+        for _ in 0..<200 where client.autoListen.suggestion == nil {
+            listener.emit(.matched(Self.autoMatch(delta: 2)))
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(client.autoListen.suggestion == Self.autoMatch(delta: 2))
+        #expect(!Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
+
+        clock.date += 120
+        listener.emit(.matched(FingerprintMatch(trackTime: 2, matchDate: clock.date, chunkStart: 0)))
+        #expect(client.autoListen.suggestion == nil)
+        #expect(Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
+    }
+
+    @Test("a match during a running correction is measured against where the correction will end")
+    func autoListenMeasuresAgainstSettledPosition() throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        client.lastSnapshot = PlaybackSnapshot(
+            sessionID: meta.sessionID, revision: meta.revision, currentTime: 100, duration: 7200, currentIndex: 0,
+            isPlaying: false, serverDate: Date(),
+            correction: PlaybackSnapshot.Correction(shift: 3, startedAt: Self.autoNow)
+        )
+
+        client.startAutoListen()
+        listener.emit(.matched(FingerprintMatch(trackTime: 103.2, matchDate: Self.autoNow, chunkStart: 0)))
+
+        #expect(Self.watchListenUpdates(sender).map(\.phase) == [.match])
+        #expect(abs((Self.watchListenUpdates(sender).first?.watchDelta ?? 0) - 0.2) < 0.01)
     }
 
     @Test("listen all film takes the candidate nearest to the playing position and reports its spread")
@@ -1422,14 +1476,14 @@ struct WatchSessionClientTests {
         let position = client.interpolatedTime
 
         client.startAutoListen()
-        listener.emit(.matched(FingerprintMatch(trackTime: position + 2, matchDate: Self.autoNow, chunkStart: 10)))
-        listener.emit(.matched(FingerprintMatch(trackTime: position + 2.5, matchDate: Self.autoNow, chunkStart: 10)))
+        listener.emit(.matched(FingerprintMatch(trackTime: position + 12, matchDate: Self.autoNow, chunkStart: 10)))
+        listener.emit(.matched(FingerprintMatch(trackTime: position + 12.5, matchDate: Self.autoNow, chunkStart: 10)))
         client.dismissAutoSuggestion()
 
         let reported = Self.watchListenUpdates(sender)
-        #expect(reported.map(\.phase) == [.match, .prompt, .match, .dismiss])
-        #expect(reported.map(\.watchDelta) == [2, 2, 2.5, 2.5])
-        #expect(reported.map(\.trackTime) == [position + 2, position + 2, position + 2.5, position + 2.5])
+        #expect(reported.map(\.phase) == [.match, .match, .prompt, .dismiss])
+        #expect(reported.map(\.watchDelta) == [12, 12.5, 12.5, 12.5])
+        #expect(reported.map(\.trackTime) == [position + 12, position + 12.5, position + 12.5, position + 12.5])
         #expect(client.autoListen.suggestion == nil)
     }
 
@@ -1471,13 +1525,14 @@ struct WatchSessionClientTests {
         let meta = try #require(client.metadata)
 
         client.startAutoListen()
-        listener.emit(.matched(Self.autoMatch(delta: 3)))
+        listener.emit(.matched(Self.autoMatch(delta: 13)))
+        listener.emit(.matched(Self.autoMatch(delta: 13)))
         sender.sentMessages = []
         client.performListenAction()
 
         #expect(Self.sentCommands(sender.sentMessages) == [.applySync(
             sessionID: meta.sessionID,
-            trackTime: 3,
+            trackTime: 13,
             matchDate: Self.autoNow,
             source: .watch,
             sha256: try #require(meta.fingerprintSHA),
@@ -1494,29 +1549,31 @@ struct WatchSessionClientTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let meta = try #require(client.metadata)
         client.startAutoListen()
-        listener.emit(.matched(Self.autoMatch(delta: 1.8)))
+        listener.emit(.matched(Self.autoMatch(delta: 11.8)))
+        listener.emit(.matched(Self.autoMatch(delta: 11.8)))
         #expect(client.autoListen.suggestion != nil)
 
         sender.holdsReplies = true
         client.applyAutoSuggestion()
-        listener.emit(.matched(Self.autoMatch(delta: 1.75)))
+        listener.emit(.matched(Self.autoMatch(delta: 11.75)))
 
         #expect(client.autoListen.suggestion == nil)
-        #expect(Self.watchListenUpdates(sender).map(\.phase) == [.match, .prompt, .match])
+        #expect(Self.watchListenUpdates(sender).map(\.phase) == [.match, .match, .prompt, .match])
 
         let answered = PlaybackSnapshot(
-            sessionID: meta.sessionID, revision: meta.revision, currentTime: 1.8, duration: 7200, currentIndex: 0,
+            sessionID: meta.sessionID, revision: meta.revision, currentTime: 11.8, duration: 7200, currentIndex: 0,
             isPlaying: false, serverDate: Self.autoNow, activeTrackID: nil, volume: nil
         )
         try #require(sender.heldReplies.last).reply(try answered.toPropertyList())
         for _ in 0..<200 where client.lastSnapshot != answered {
             try await Task.sleep(for: .milliseconds(5))
         }
-        listener.emit(.matched(Self.autoMatch(delta: 1.75)))
+        listener.emit(.matched(Self.autoMatch(delta: 11.75)))
         #expect(client.autoListen.suggestion == nil)
 
-        listener.emit(.matched(Self.autoMatch(delta: 4.0)))
-        #expect(client.autoListen.suggestion == Self.autoMatch(delta: 4.0))
+        listener.emit(.matched(Self.autoMatch(delta: 25)))
+        listener.emit(.matched(Self.autoMatch(delta: 25)))
+        #expect(client.autoListen.suggestion == Self.autoMatch(delta: 25))
     }
 
     @Test("a failed apply lets the next match prompt again")
@@ -1524,16 +1581,17 @@ struct WatchSessionClientTests {
         let (client, sender, listener, dir) = try makeAutoClient()
         defer { try? FileManager.default.removeItem(at: dir) }
         client.startAutoListen()
-        listener.emit(.matched(Self.autoMatch(delta: 1.8)))
+        listener.emit(.matched(Self.autoMatch(delta: 11.8)))
+        listener.emit(.matched(Self.autoMatch(delta: 11.8)))
 
         sender.nextError = WatchMessageError.notReachable
         client.applyAutoSuggestion()
         for _ in 0..<200 where client.autoListen.suggestion == nil {
-            listener.emit(.matched(Self.autoMatch(delta: 1.8)))
+            listener.emit(.matched(Self.autoMatch(delta: 11.8)))
             try await Task.sleep(for: .milliseconds(5))
         }
 
-        #expect(client.autoListen.suggestion == Self.autoMatch(delta: 1.8))
+        #expect(client.autoListen.suggestion == Self.autoMatch(delta: 11.8))
     }
 
     @Test("stopping listen all film cancels the listener and resets the state")
@@ -1711,38 +1769,17 @@ struct WatchSessionClientTests {
         return try snapshot.toPropertyList()
     }
 
-    @Test("the listen action starts listening when idle and is ignored while listening")
-    func listenActionStartsWhenIdle() throws {
-        let (client, sender, _, dir) = try makeListeningClient()
+    @Test("the listen action starts listen all film when it is off and does nothing without a prompt")
+    func listenActionStartsAutoListen() throws {
+        let (client, sender, _, dir) = try makeAutoClient()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         client.performListenAction()
-        #expect(client.listenPanel.phase == .listening)
-        #expect(Self.sentCommands(sender.sentMessages).contains(.startListening(listenID: testListenID)))
+        #expect(client.autoListen.isOn)
 
         sender.sentMessages = []
         client.performListenAction()
         #expect(Self.sentCommands(sender.sentMessages).isEmpty)
-    }
-
-    @Test("the listen action applies a shown match")
-    func listenActionAppliesShownMatch() async throws {
-        let (client, sender, _, dir) = try makeListeningClient()
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        client.performListenAction()
-        let update = ListenUpdate(listenID: testListenID, source: .phone, event: ListenEvent(phase: .matched(Self.listenMatch), listenSeconds: 3))
-        client.handleReceivedMessage(try update.toPropertyList())
-        sender.sentMessages = []
-        sender.nextReply = try Self.sessionReply(for: client)
-        client.performListenAction()
-        try await Task.sleep(for: .milliseconds(50))
-
-        let applies = Self.sentCommands(sender.sentMessages).filter { command in
-            guard case .applySync = command else { return false }
-            return true
-        }
-        #expect(applies.count == 1)
     }
 
     @Test("applyShownMatch sends applySync and stops the watch listener")

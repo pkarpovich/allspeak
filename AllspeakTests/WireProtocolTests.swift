@@ -62,6 +62,9 @@ struct WireProtocolTests {
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000001")!, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.25), source: .phone, sha256: "abc123"),
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000002")!, trackTime: 30, matchDate: Date(timeIntervalSince1970: 1_700_000_000), source: .watch, sha256: "def456"),
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000003")!, trackTime: 45, matchDate: Date(timeIntervalSince1970: 1_700_000_000), source: .watch, sha256: "def456", listenID: testListenID),
+        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000004")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: testListenID),
+        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000005")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: nil),
+        WatchCommand.undoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000006")!),
     ])
     func watchCommandRoundTrip(command: WatchCommand) throws {
         let plist = try command.toPropertyList()
@@ -160,6 +163,23 @@ struct WireProtocolTests {
         #expect(decoded.volume == 0.62)
     }
 
+    @Test("PlaybackSnapshot round-trips a running correction")
+    func playbackSnapshotCorrectionRoundTrip() throws {
+        let correction = PlaybackSnapshot.Correction(shift: -1.5, startedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let snapshot = PlaybackSnapshot(
+            sessionID: UUID(),
+            revision: 1,
+            currentTime: 1.0,
+            duration: 10.0,
+            currentIndex: 0,
+            isPlaying: true,
+            serverDate: Date(timeIntervalSince1970: 1_700_000_001),
+            correction: correction
+        )
+        let decoded = try PlaybackSnapshot(propertyList: try snapshot.toPropertyList())
+        #expect(decoded.correction == correction)
+    }
+
     @Test("PlaybackSnapshot decodes a payload without volume (older phone build)")
     func playbackSnapshotMissingVolume() throws {
         let snapshot = PlaybackSnapshot(
@@ -173,6 +193,7 @@ struct WireProtocolTests {
         )
         let decoded = try PlaybackSnapshot(propertyList: try snapshot.toPropertyList())
         #expect(decoded.volume == nil)
+        #expect(decoded.correction == nil)
     }
 
     @Test("SessionMetadata round-trips via property list")
@@ -371,7 +392,7 @@ struct WireProtocolTests {
         #expect(try ListenUpdate(propertyList: plist) == update)
     }
 
-    @Test("a prompt or dismiss update is no listener event", arguments: [ListenUpdate.Phase.prompt, .dismiss])
+    @Test("a prompt, dismiss, correct or undo update is no listener event", arguments: [ListenUpdate.Phase.prompt, .dismiss, .correct, .undo])
     func suggestionUpdatesAreNotListenerEvents(phase: ListenUpdate.Phase) {
         #expect(ListenUpdate(listenID: testListenID, source: .watch, phase: phase, trackTime: 1, matchDate: Self.listenDate, listenSeconds: 2).event == nil)
     }

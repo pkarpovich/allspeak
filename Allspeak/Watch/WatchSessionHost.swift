@@ -136,6 +136,14 @@ final class WatchSessionHost: NSObject {
             ) else {
                 return .empty
             }
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
+            guard coordinator.autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID) else {
+                return .empty
+            }
+        case .undoSync(let sessionID):
+            guard coordinator.undoSync(sessionID: sessionID) else {
+                return .empty
+            }
         default:
             coordinator.apply(command)
         }

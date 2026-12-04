@@ -402,4 +402,22 @@ struct AutoListenStateTests {
         #expect(!AutoListenState.agrees(match(trackTime: 100, at: 0), match(trackTime: 112.1, at: 10)))
         #expect(!AutoListenState.agrees(match(trackTime: 100, at: 10), match(trackTime: 90, at: 0)))
     }
+
+    @Test("auto-sync corrects a shift up to 10 s on its own and leaves a bigger one to a prompt")
+    func autoSyncLimit() {
+        let state = AutoListenState(isOn: true)
+        #expect(state.correctsOnItsOwn(delta: 1.2, now: t0))
+        #expect(state.correctsOnItsOwn(delta: -10, now: t0))
+        #expect(!state.correctsOnItsOwn(delta: 10.1, now: t0))
+        #expect(!state.correctsOnItsOwn(delta: -42, now: t0))
+    }
+
+    @Test("after an undo auto-sync leaves every shift to a prompt until the pause ends")
+    func autoSyncPausedAfterUndo() {
+        var state = AutoListenState(isOn: true)
+        state.correctionsPausedUntil = t0.addingTimeInterval(AutoListenState.undoPause)
+        #expect(!state.correctsOnItsOwn(delta: 2, now: t0))
+        #expect(!state.correctsOnItsOwn(delta: 2, now: t0.addingTimeInterval(119)))
+        #expect(state.correctsOnItsOwn(delta: 2, now: t0.addingTimeInterval(120)))
+    }
 }

@@ -84,9 +84,10 @@ sound, see below.
 A catalog session can carry an optional ShazamKit fingerprint (a
 `.shazamcatalog` built on the Mac from the music and effects of the same RU
 track, in 600 s chunks with 30 s overlap; each chunk's media item has
-`subtitle = "abs_start=<seconds>"`). When it does, the watch shows a `Listen`
-page right after the transport page. There is no listening UI on the phone and
-no automatic or background listening.
+`subtitle = "abs_start=<seconds>"`). When it does, the watch shows an `Auto-sync`
+page right after the transport page (see "Auto-sync" below). There is no listening UI on the phone.
+
+The one-tap listen described in this list has had no entry point on the watch since auto-sync: the page and the Action button start auto-sync. Its code is still in place.
 
 - The Listen page shows the film position and the time left, like the
   transport page.
@@ -166,18 +167,26 @@ the 120 s timeout and without the phone. While it runs the watch sends `requestS
 (interruption, error) starts again the next time the app becomes active; only
 `Stop` and a session change end it for good. Every match is reported as a watch `listen` event of one
 `listenID`, and every attempt without a match (one per 3 s of audio) as a `nomatch` event, so the
-log shows whether the matcher kept running with the wrist down. A match whose offset is over 1 s switches to the Listen page with
-`Apply` / `Dismiss` and the success haptic; a later match under 1 s clears it. After `Apply`, matches raise no prompt until the phone answers: until then the watch still has the old position and would ask for the same shift again.
+log shows whether the matcher kept running with the wrist down. A match whose offset is over 1 s is a shift; what happens to it is in "Auto-sync" below. After `Apply` or a correction, matches are ignored until the phone answers: until then the watch still has the old position and would ask for the same shift again.
 When one match names several places of the film (overlapping chunks, or
 repeated music inside a scene), the watch takes the one nearest to the playing
 position and the `listen` line logs the `spread` between them.
 An offset over 3 s waits for a second match within 30 s whose track time
 advanced with the clock (within 2 s) before it is shown: repeated music inside
 a scene matches the wrong place of the film with a track time that stays put,
-and a match that disagrees drops the waiting one. Nothing is applied on its
-own; `Apply` and the Action button send the usual `applySync`. Telemetry
+and a match that disagrees drops the waiting one. Telemetry
 samples go to the phone in batches of 12 (one minute) instead of once at the
 end.
+
+#### Auto-sync
+
+Listen all film corrects the dub on its own. A shift from 1 to 10 s goes to the phone as `autoSync(sessionID:trackTime:matchDate:sha256:listenID:)`, with no prompt and no haptic. The phone does not jump: it plays the dub at 1.2x (dub behind the film) or 0.8x (dub ahead) until the shift is made up, 1 s of shift per 5 s, then goes back to 1x. So no speech is skipped or repeated. Pavel heard no difference at 0.8x-1.2x on a dialogue stretch, through `AVAudioPlayer`, which plays the dub. A new correction replaces the rest of a running one. A pause, seek, skip, apply or track switch stops it. The snapshot carries the running correction (`shift`, `rate`, `endsAt`), so the watch counts the faster or slower playback into its position, and compares a new match with the position where the running correction will end.
+
+A shift over 10 s stays a prompt: `Apply` / `Dismiss` with the success haptic, and `Apply` and the Action button send the usual `applySync`. Such a shift is almost always repeated audio in the film (+42 s on Wild Horse Nine) or the first sync after the ads.
+
+`Undo` sends `undoSync(sessionID:)`: the phone jumps to where the dub would be without the last correction (the part applied so far if it still runs). For 2 minutes after an undo every shift is a prompt, because false matches come in series (82 s on Wild Horse Nine).
+
+The page shows the film position, `In sync` with the last match and the last fix, or the running correction with its rate, the seconds left and a progress bar, with `Undo` and `Stop`. In Always On, which redraws an app at most once a minute, it shows the time left in large type and the sync state below it. With auto-sync off the page has one `Start` button.
 
 The watch records the hall itself instead of using `SHManagedSession`, which records in `shazamd`. With the daemon recording, the `audio` background mode did not keep the app running: in Always On the process froze for up to 44 s while the daemon kept recording, and the first 12 s block recorded after a freeze began was matched only at wake-up, so every match after a freeze was stale by the freeze minus 12 s (Runner, Clayface first run). With the app recording, the background mode keeps the process on its own capture, and a frozen process records nothing, so there is nothing stale to match. While the mode is on the watch also runs a `WKExtendedRuntimeSession` of the `physical-therapy` type (`WKBackgroundModes`), started on the tap and re-armed whenever the app becomes active; it lasts up to an hour and raising the wrist after it expires starts a new one.
 
@@ -227,11 +236,12 @@ Event types:
 - `listen` - a cinema-listen phase: `listenID` (shared by the phone and the
   watch listen of one attempt and by its `apply`; the watch sends it with `applySync`, so an apply from listen all film carries that run's id), `source` (phone or watch),
   `phase` (`start`, `match`, `nomatch`, `timeout`, `cancel`, `interrupted`,
-  `failed`, `apply`, `prompt`, `dismiss`), `listenSec`, and `error` on failure. A watch `match` or `nomatch` carries `compute`, the seconds that attempt took (signature and catalog search). A watch `match` also carries `watchDelta`, the shift the watch computed when the match arrived (the phone's `delta` is computed when the line is delivered, which can be minutes later), and `alts`, the other candidates of that match as `[trackTime, chunk]` pairs. In listen all film `prompt` marks the moment a sync suggestion appears on the watch and `dismiss` the user rejecting it, both with the suggestion's `trackTime`, `chunk` and `watchDelta`. A match adds
+  `failed`, `apply`, `prompt`, `dismiss`, `correct`, `undo`), `listenSec`, and `error` on failure. In auto-sync `correct` marks a shift the watch sent to the phone as a correction, with its `trackTime`, `chunk` and `watchDelta`, and `undo` the user's Undo. A watch `match` or `nomatch` carries `compute`, the seconds that attempt took (signature and catalog search). A watch `match` also carries `watchDelta`, the shift the watch computed when the match arrived (the phone's `delta` is computed when the line is delivered, which can be minutes later), and `alts`, the other candidates of that match as `[trackTime, chunk]` pairs. In listen all film `prompt` marks the moment a sync suggestion appears on the watch and `dismiss` the user rejecting it, both with the suggestion's `trackTime`, `chunk` and `watchDelta`. A match adds
   `trackTime`, the matched `chunk` start, ShazamKit's `skew` (frequency skew of
   the hall audio against the reference), `delta` against the current position
   and the output `latency`; `apply` adds `elapsed` since the match and the seek
   `target`.
+- `correction` - an auto-sync correction on the phone: `phase` (`start`, `replace` for a new one over a running one, `done`, `cancel` by a pause or a jump, `undo`), `shift` (for `undo` the part taken back, with the sign of the jump), `rate`, `pos` and the `listenID` of the run.
 - `watchSample` - the watch process every 5 s during a watch listen, sent in one
   batch when the listen ends: `listenID`, `listenSec`, address space in use
   `vmMB`, `footprintMB`, `availMB` left before the memory limit, watch app state
