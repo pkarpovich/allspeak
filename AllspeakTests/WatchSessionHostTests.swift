@@ -766,13 +766,39 @@ struct WatchSessionHostTests {
         #expect(applied.currentTime >= 1.99)
         #expect(applied.currentTime < 3.0)
 
-        let corrected = await fixture.host.dispatch(.autoSync(sessionID: fixture.sessionUUID, trackTime: 4.0, matchDate: now, sha256: sha, listenID: testListenID))
+        let corrected = await fixture.host.dispatch(.autoSync(sessionID: fixture.sessionUUID, trackTime: 4.0, matchDate: now, sha256: sha, listenID: testListenID, sentAt: now))
         #expect(corrected.correction?.rate == 1.2)
 
         let undone = await fixture.host.dispatch(.undoSync(sessionID: fixture.sessionUUID))
         #expect(undone != .empty)
         #expect(undone.correction == nil)
         #expect(await fixture.host.dispatch(.undoSync(sessionID: fixture.sessionUUID)) == .empty)
+    }
+
+    @Test("an autoSync that arrives by transferUserInfo, with no reply, runs and its ack rides the context")
+    func queuedAutoSyncAckedInContext() async throws {
+        let fixture = try await makeMultiTrackFixture(fingerprint: (Self.fingerprintSHA, Self.fingerprintData))
+        defer {
+            fixture.coordinator.endSession()
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        fixture.coordinator.routeReader = { ("Speaker", "Speaker", 0) }
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        fixture.coordinator.now = { now }
+        fixture.coordinator.play()
+
+        fixture.host.receive(.autoSync(
+            sessionID: fixture.sessionUUID, trackTime: 3, matchDate: now,
+            sha256: Self.fingerprintSHA.lowercased(), listenID: testListenID, sentAt: now
+        )) { _ in }
+        for _ in 0..<200 where fixture.coordinator.correction == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        #expect(fixture.coordinator.correction?.rate == 1.2)
+        var contexts: [[String: Any]] = []
+        fixture.host.broadcastCurrentSession(sendContext: { contexts.append($0) })
+        #expect(try SessionMetadata(propertyList: try #require(contexts.first)).ack == CommandAck(sentAt: now, applied: true))
     }
 
     @Test("received commands run one at a time in arrival order and each gets its reply")

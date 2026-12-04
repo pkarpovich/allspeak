@@ -1154,13 +1154,15 @@ struct WatchSessionClientTests {
 
         listener.emit(.matched(Self.autoMatch(delta: -2.5)))
         #expect(client.autoListen.suggestion == nil)
-        #expect(Self.sentCommands(sender.sentMessages).last == .autoSync(
+        #expect(Self.sentCommands(sender.transferredUserInfo).last == .autoSync(
             sessionID: meta.sessionID,
             trackTime: -2.5,
             matchDate: Self.autoNow,
             sha256: try #require(meta.fingerprintSHA),
-            listenID: testListenID
+            listenID: testListenID,
+            sentAt: Self.autoNow
         ))
+        #expect(sender.sentMessages.isEmpty)
 
         listener.emit(.matched(Self.autoMatch(delta: 0.2)))
         #expect(client.autoListen.suggestion == nil)
@@ -1171,6 +1173,84 @@ struct WatchSessionClientTests {
             return update.phase
         }
         #expect(phases == [.start, .match, .match, .correct, .match])
+    }
+
+    private static func autoSyncs(_ sender: MockSender) -> [WatchCommand] {
+        sentCommands(sender.transferredUserInfo).filter { if case .autoSync = $0 { true } else { false } }
+    }
+
+    private static func with(_ meta: SessionMetadata, ack: CommandAck) -> SessionMetadata {
+        SessionMetadata(
+            sessionID: meta.sessionID, revision: meta.revision, title: meta.title, duration: meta.duration, cueCount: meta.cueCount,
+            isPlaying: meta.isPlaying, currentTime: meta.currentTime, tracks: meta.tracks, activeTrackID: meta.activeTrackID,
+            serverDate: meta.serverDate, fingerprintSHA: meta.fingerprintSHA, catalogID: meta.catalogID, subtitleSHA: meta.subtitleSHA,
+            correction: meta.correction, ack: ack
+        )
+    }
+
+    @Test("a correction waits for its ack in the context: the ack sets the last fix, and the next match corrects again")
+    func autoSyncAckSetsLastFix() throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        let clock = Clock()
+        client.now = { clock.date }
+        client.startAutoListen()
+        let sentAt = clock.date
+
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        clock.date += 3
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        #expect(Self.autoSyncs(sender).count == 1)
+
+        client.handleReceivedApplicationContext(try Self.with(meta, ack: CommandAck(sentAt: sentAt, applied: true)).toPropertyList())
+        #expect(client.autoListen.lastFix == AutoListenState.Fix(shift: 2.5, position: 0))
+
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        #expect(Self.autoSyncs(sender).count == 2)
+    }
+
+    @Test("without an ack the watch corrects again after the ack timeout, and an ack of a dropped command sets no last fix")
+    func autoSyncAckTimeout() throws {
+        let (client, sender, listener, dir) = try makeAutoClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meta = try #require(client.metadata)
+        let clock = Clock()
+        client.now = { clock.date }
+        client.startAutoListen()
+
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        clock.date += WatchSessionClient.ackTimeout - 0.1
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        #expect(Self.autoSyncs(sender).count == 1)
+        clock.date += 0.2
+        let secondSentAt = clock.date
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        #expect(Self.autoSyncs(sender).count == 2)
+
+        client.handleReceivedApplicationContext(try Self.with(meta, ack: CommandAck(sentAt: secondSentAt, applied: false)).toPropertyList())
+        #expect(client.autoListen.lastFix == nil)
+        listener.emit(.matched(FingerprintMatch(trackTime: 2.5, matchDate: clock.date, chunkStart: 0)))
+        #expect(Self.autoSyncs(sender).count == 3)
+        #expect(sender.sentMessages.filter { (try? WatchCommand(propertyList: $0)).map { if case .autoSync = $0 { true } else { false } } ?? false }.isEmpty)
+    }
+
+    @Test("each received context is reported with the phone's push date and the receipt date")
+    func contextReceiptReported() throws {
+        let (client, sender, dir) = try makeClient()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let serverDate = Date(timeIntervalSince1970: 6_000_000)
+        let receivedAt = serverDate.addingTimeInterval(0.4)
+        client.now = { receivedAt }
+        let meta = SessionMetadata(
+            sessionID: UUID(), revision: 1, title: "Digger",
+            duration: 7200, cueCount: 0, isPlaying: true, currentTime: 10, serverDate: serverDate
+        )
+
+        client.receiveApplicationContext(try meta.toPropertyList())
+
+        #expect(Self.sentCommands(sender.transferredUserInfo) == [.contextReceipt(ContextReceipt(serverDate: serverDate, receivedAt: receivedAt))])
+        #expect(client.metadata == meta)
     }
 
     @Test("a listen all film started right after launch is not reported as the aborted one")
@@ -1365,12 +1445,12 @@ struct WatchSessionClientTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(client.autoListen.suggestion == Self.autoMatch(delta: 2))
-        #expect(!Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
+        #expect(!Self.sentCommands(sender.transferredUserInfo).contains { if case .autoSync = $0 { true } else { false } })
 
         clock.date += 120
         listener.emit(.matched(FingerprintMatch(trackTime: 2, matchDate: clock.date, chunkStart: 0)))
         #expect(client.autoListen.suggestion == nil)
-        #expect(Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
+        #expect(Self.sentCommands(sender.transferredUserInfo).contains { if case .autoSync = $0 { true } else { false } })
     }
 
     @Test("the correction comes from the newer of the snapshot and the metadata, as the position does")
@@ -1440,7 +1520,7 @@ struct WatchSessionClientTests {
         let reported = Self.watchListenUpdates(sender)
         #expect(reported.map(\.phase) == [.match])
         #expect(reported.first?.trackTime == 105)
-        #expect(!Self.sentCommands(sender.sentMessages).contains { if case .autoSync = $0 { true } else { false } })
+        #expect(!Self.sentCommands(sender.transferredUserInfo).contains { if case .autoSync = $0 { true } else { false } })
     }
 
     @Test("an Undo that does not reach the phone keeps the last fix so it can be tried again")

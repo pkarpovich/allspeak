@@ -60,8 +60,9 @@ struct WireProtocolTests {
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000001")!, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.25), source: .phone, sha256: "abc123"),
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000002")!, trackTime: 30, matchDate: Date(timeIntervalSince1970: 1_700_000_000), source: .watch, sha256: "def456"),
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000003")!, trackTime: 45, matchDate: Date(timeIntervalSince1970: 1_700_000_000), source: .watch, sha256: "def456", listenID: testListenID),
-        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000004")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: testListenID),
-        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000005")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: nil),
+        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000004")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: testListenID, sentAt: Date(timeIntervalSince1970: 1_700_000_001.25)),
+        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000005")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: nil, sentAt: Date(timeIntervalSince1970: 1_700_000_001)),
+        WatchCommand.contextReceipt(ContextReceipt(serverDate: Date(timeIntervalSince1970: 1_700_000_000), receivedAt: Date(timeIntervalSince1970: 1_700_000_000.75))),
         WatchCommand.undoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000006")!),
     ])
     func watchCommandRoundTrip(command: WatchCommand) throws {
@@ -335,6 +336,17 @@ struct WireProtocolTests {
         #expect(try SessionMetadata(propertyList: try meta.toPropertyList()).correction == correction)
         let plain = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1)
         #expect(try SessionMetadata(propertyList: try plain.toPropertyList()).correction == nil)
+    }
+
+    @Test("SessionMetadata round-trips the command ack to the millisecond and decodes nil without one")
+    func sessionMetadataAckRoundTrip() throws {
+        let ack = CommandAck(sentAt: Date(timeIntervalSinceReferenceDate: 786_543_210.123_456_7), applied: true)
+        let meta = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1, ack: ack)
+        let decoded = try #require(try SessionMetadata(propertyList: try meta.toPropertyList()).ack)
+        #expect(abs(decoded.sentAt.timeIntervalSince(ack.sentAt)) < 0.001)
+        #expect(decoded.applied)
+        let plain = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1)
+        #expect(try SessionMetadata(propertyList: try plain.toPropertyList()).ack == nil)
     }
 
     @Test("SessionMetadata decodes a payload without serverDate (older phone build)")

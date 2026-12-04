@@ -66,6 +66,7 @@ final class PlaybackCoordinator {
     // Task.sleep keeps running in the background, unlike the display link
     // behind onTick.
     var positionSaveInterval: Duration = .seconds(5)
+    static let contextRefreshInterval: TimeInterval = 60
     private var positionSaver: Task<Void, Never>?
     var systemVolumeReader: () -> Float = { AVAudioSession.sharedInstance().outputVolume }
     var routeReader: DiagnosticsMonitor.Route = {
@@ -78,6 +79,7 @@ final class PlaybackCoordinator {
     private var lastCorrection: PlaybackSnapshot.Correction?
     private var correctionListenID: UUID?
     private var correctionEnd: Task<Void, Never>?
+    private var lastAck: CommandAck?
 
     init() {}
 
@@ -265,10 +267,20 @@ final class PlaybackCoordinator {
         positionSaver?.cancel()
         let interval = positionSaveInterval
         positionSaver = Task { [weak self] in
+            var lastContextPush = Date()
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard !Task.isCancelled, let controller = self?.controller, controller.isPlayerPlaying else { continue }
                 await controller.persistPosition()
+                #if os(iOS)
+                // A push a minute while playing, so the hall log shows whether the
+                // context reaches a watch with the wrist down: the watch reports
+                // each receipt.
+                if Date().timeIntervalSince(lastContextPush) >= Self.contextRefreshInterval {
+                    lastContextPush = Date()
+                    WatchSessionHost.shared.broadcastCurrentSession()
+                }
+                #endif
             }
         }
     }
@@ -602,6 +614,7 @@ final class PlaybackCoordinator {
 
     func endSession() {
         cancelCorrection()
+        lastAck = nil
         loadGeneration += 1
         monitor?.stop()
         monitor = nil
@@ -673,7 +686,8 @@ final class PlaybackCoordinator {
             fingerprintSHA: fingerprint?.sha256,
             catalogID: catalogSource?.catalogID,
             subtitleSHA: catalogSource?.subtitleSHA,
-            correction: correction
+            correction: correction,
+            ack: lastAck
         )
     }
 
@@ -797,8 +811,8 @@ final class PlaybackCoordinator {
             noteWatchListenEvent(update)
         case .applySync(let sessionID, let trackTime, let matchDate, let source, let sha256, let listenID):
             applySync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, source: source, sha256: sha256, listenID: listenID)
-        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
-            autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID)
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID, let sentAt):
+            autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID, sentAt: sentAt)
         case .undoSync(let sessionID):
             undoSync(sessionID: sessionID)
         case .watchDownload(let event):
@@ -811,6 +825,8 @@ final class PlaybackCoordinator {
             markDesync(source: .watch, watchPosition: mark.position, eventDate: mark.eventDate)
         case .watchState(let event):
             noteWatchState(event)
+        case .contextReceipt(let receipt):
+            noteContextReceipt(receipt)
         }
     }
 
@@ -851,6 +867,19 @@ final class PlaybackCoordinator {
         diagnostics.logOrHold(.watchState(kind: event.kind.rawValue, state: event.state, pos: controller?.livePosition, rxDelay: rxDelay(since: event.eventDate) ?? 0))
     }
 
+    func noteContextReceipt(_ receipt: ContextReceipt) {
+        diagnostics.logOrHold(.context(
+            phase: .receipt,
+            pos: controller?.livePosition,
+            age: receipt.receivedAt.timeIntervalSince(receipt.serverDate),
+            rxDelay: rxDelay(since: receipt.receivedAt)
+        ))
+    }
+
+    func noteContextPush(error: String?) {
+        diagnostics.logOrHold(.context(phase: error == nil ? .push : .failed, pos: controller?.livePosition, error: error))
+    }
+
     private func rxDelay(since date: Date?) -> Double? {
         date.map { now().timeIntervalSince($0) }
     }
@@ -885,15 +914,49 @@ final class PlaybackCoordinator {
         return true
     }
 
+    // The transferUserInfo queue can hold a command for days (reports from
+    // 2026-12-01 arrived on 12-04). Matches come p99 64 s apart, so a dropped
+    // correction costs less than a late one applied.
+    static let autoSyncMaxAge: TimeInterval = 15
+
     // Moves the dub to the matched position by playing it at 1.2x or 0.8x until
     // the shift is made up, so no speech is skipped or repeated. A new match
-    // replaces the rest of a running correction.
+    // replaces the rest of a running correction. The command comes without a
+    // reply channel, so the phone is the judge: it checks the shift against its
+    // own position, and the watch learns the outcome from `lastAck` in the
+    // context.
     @discardableResult
-    func autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?) -> Bool {
-        guard let controller, controller.isPlaying, sessionUUID == sessionID, fingerprint?.sha256 == sha256 else { return false }
+    func autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?, sentAt: Date) -> Bool {
         let now = self.now()
-        let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: routeReader().latency)
+        let age = now.timeIntervalSince(sentAt)
+        if let lastAck, sentAt <= lastAck.sentAt {
+            diagnostics.logOrHold(.syncDrop(reason: .repeated, age: age, shift: nil, pos: controller?.livePosition, listenID: listenID))
+            return false
+        }
+        let applied = correct(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID, now: now, age: age)
+        lastAck = CommandAck(sentAt: sentAt, applied: applied)
+        return applied
+    }
+
+    private func correct(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?, now: Date, age: Double) -> Bool {
+        guard let controller, controller.isPlaying, sessionUUID == sessionID, fingerprint?.sha256 == sha256 else {
+            diagnostics.logOrHold(.syncDrop(reason: .inactive, age: age, shift: nil, pos: controller?.livePosition, listenID: listenID))
+            return false
+        }
         let pos = controller.livePosition
+        guard age <= Self.autoSyncMaxAge else {
+            diagnostics.logOrHold(.syncDrop(reason: .stale, age: age, shift: nil, pos: pos, listenID: listenID))
+            return false
+        }
+        let latency = routeReader().latency
+        let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: latency)
+        // The watch's delta has no output latency; judging target - pos would drop a drift the watch sent near either limit.
+        let left = target - latency - pos - (correction?.remaining(at: now) ?? 0)
+        guard abs(left) > AutoListenState.suggestionThreshold, abs(left) <= AutoListenState.autoSyncLimit else {
+            let reason: DiagnosticsEvent.SyncDropReason = abs(left) > AutoListenState.autoSyncLimit ? .large : .small
+            diagnostics.logOrHold(.syncDrop(reason: reason, age: age, shift: left, pos: pos, listenID: listenID))
+            return false
+        }
         let next = PlaybackSnapshot.Correction(shift: target - pos, startedAt: now)
         let phase: DiagnosticsEvent.CorrectionPhase = correction == nil ? .start : .replace
         correctionEnd?.cancel()

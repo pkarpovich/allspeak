@@ -1289,7 +1289,7 @@ struct PlaybackCoordinatorTests {
         try Data([1, 2, 3]).write(to: fixture.storage.fingerprintURL(sessionID: fixture.sessionUUID, sha256: "abc123", filename: "film.shazamcatalog"))
         await fixture.coordinator.refreshIfActive(sessionID: fixture.sessionID)
         fixture.coordinator.play()
-        #expect(fixture.coordinator.autoSync(sessionID: fixture.sessionUUID, trackTime: 3, matchDate: Date(), sha256: "abc123", listenID: nil))
+        #expect(fixture.coordinator.autoSync(sessionID: fixture.sessionUUID, trackTime: 3, matchDate: Date(), sha256: "abc123", listenID: nil, sentAt: Date()))
 
         try await fixture.repo.setActiveTrack(sessionID: fixture.sessionID, trackID: fixture.track2UUID)
         await fixture.coordinator.refreshIfActive(sessionID: fixture.sessionID)
@@ -1772,7 +1772,7 @@ struct PlaybackCoordinatorTests {
         let controller = try #require(fixture.coordinator.controller)
         let sessionID = try #require(fixture.coordinator.sessionUUID)
 
-        let started = fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3.0, matchDate: Self.listenNow.addingTimeInterval(-0.5), sha256: "abc123", listenID: testListenID)
+        let started = fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3.0, matchDate: Self.listenNow.addingTimeInterval(-0.5), sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow)
 
         #expect(started)
         #expect(controller.rate == 1.2)
@@ -1800,9 +1800,9 @@ struct PlaybackCoordinatorTests {
         let controller = try #require(fixture.coordinator.controller)
         let sessionID = try #require(fixture.coordinator.sessionUUID)
 
-        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 1, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 1, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow)
         #expect(abs(controller.rate - 0.8) < 0.001)
-        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4.5, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4.5, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow.addingTimeInterval(1))
         #expect(controller.rate == 1.2)
 
         #expect(try Self.correctionLines(fixture.log).map { $0["phase"] as? String } == ["start", "replace"])
@@ -1815,7 +1815,7 @@ struct PlaybackCoordinatorTests {
         fixture.coordinator.play()
         let controller = try #require(fixture.coordinator.controller)
         let sessionID = try #require(fixture.coordinator.sessionUUID)
-        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow)
 
         fixture.coordinator.pause()
 
@@ -1832,7 +1832,7 @@ struct PlaybackCoordinatorTests {
         fixture.coordinator.play()
         let controller = try #require(fixture.coordinator.controller)
         let sessionID = try #require(fixture.coordinator.sessionUUID)
-        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow)
         fixture.coordinator.now = { Self.listenNow.addingTimeInterval(5) }
 
         #expect(fixture.coordinator.undoSync(sessionID: sessionID))
@@ -1859,7 +1859,7 @@ struct PlaybackCoordinatorTests {
         fixture.coordinator.seek(to: 2)
         fixture.coordinator.play()
         let sessionID = try #require(fixture.coordinator.sessionUUID)
-        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID)
+        fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 4, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow)
         fixture.coordinator.now = { Self.listenNow.addingTimeInterval(5) }
         fixture.coordinator.pause()
         fixture.coordinator.play()
@@ -1876,6 +1876,81 @@ struct PlaybackCoordinatorTests {
         #expect(abs(undoPos - 1 - time) < 0.002)
     }
 
+    private static func syncDropLines(_ log: DiagnosticsLog) throws -> [[String: Any]] {
+        try readJSONLines(try #require(log.currentFileURL)).filter { $0["event"] as? String == "syncDrop" }
+    }
+
+    @Test("autoSync drops a command older than 15 s, logs its age, and acks it as not applied")
+    func autoSyncDropsStaleCommand() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+        let sentAt = Self.listenNow.addingTimeInterval(-16)
+
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: sentAt))
+
+        #expect(controller.rate == 1)
+        #expect(try Self.correctionLines(fixture.log).isEmpty)
+        let drop = try #require(try Self.syncDropLines(fixture.log).first)
+        #expect(drop["reason"] as? String == "stale")
+        #expect(drop["age"] as? Double == 16)
+        #expect(fixture.coordinator.currentMetadata()?.ack == CommandAck(sentAt: sentAt, applied: false))
+    }
+
+    @Test("autoSync drops a command not newer than the last one it processed, so a repeat from the queue changes nothing")
+    func autoSyncDropsRepeatedCommand() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        #expect(fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow))
+        let correction = fixture.coordinator.correction
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 6, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow))
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 6, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow.addingTimeInterval(-1)))
+
+        #expect(fixture.coordinator.correction == correction)
+        #expect(try Self.correctionLines(fixture.log).map { $0["phase"] as? String } == ["start"])
+        #expect(try Self.syncDropLines(fixture.log).map { $0["reason"] as? String } == ["repeated", "repeated"])
+        #expect(fixture.coordinator.currentMetadata()?.ack == CommandAck(sentAt: Self.listenNow, applied: true))
+    }
+
+    @Test("autoSync judges the shift against its own position and the running correction: a repeat of the same shift does nothing, over 10 s is dropped")
+    func autoSyncJudgesShiftItself() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let controller = try #require(fixture.coordinator.controller)
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        #expect(fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow))
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow.addingTimeInterval(1)))
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 14, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow.addingTimeInterval(2)))
+        #expect(controller.rate == 1.2)
+        #expect(fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 0.5, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow.addingTimeInterval(3)))
+        #expect(abs((fixture.coordinator.correction?.shift ?? 0) - 0.7) < 0.05)
+
+        let drops = try Self.syncDropLines(fixture.log)
+        #expect(drops.map { $0["reason"] as? String } == ["small", "large"])
+        #expect(abs((drops.first?["shift"] as? Double ?? 9) + Self.listenLatency) < 0.05)
+        #expect(abs((drops.last?["shift"] as? Double ?? 0) - (11 - Self.listenLatency)) < 0.05)
+        #expect(try Self.correctionLines(fixture.log).map { $0["phase"] as? String } == ["start", "replace"])
+    }
+
+    @Test("autoSync judges the watch's delta without the output latency, so a 9.9 s drift the watch sends is applied, not dropped as over 10 s")
+    func autoSyncJudgesWithoutLatency() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        #expect(fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 9.9, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow))
+        #expect(abs((fixture.coordinator.correction?.shift ?? 0) - (9.9 + Self.listenLatency)) < 0.05)
+        #expect(try Self.syncDropLines(fixture.log).isEmpty)
+    }
+
     @Test("autoSync on a paused player and Undo with nothing to undo are refused")
     func autoSyncRefusals() async throws {
         let fixture = try await Self.makeListenFixture(withFingerprint: true)
@@ -1883,10 +1958,11 @@ struct PlaybackCoordinatorTests {
         let controller = try #require(fixture.coordinator.controller)
         let sessionID = try #require(fixture.coordinator.sessionUUID)
 
-        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: nil))
+        #expect(!fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 3, matchDate: Self.listenNow, sha256: "abc123", listenID: nil, sentAt: Self.listenNow))
         #expect(!fixture.coordinator.undoSync(sessionID: sessionID))
         #expect(controller.rate == 1)
         #expect(try Self.correctionLines(fixture.log).isEmpty)
+        #expect(try Self.syncDropLines(fixture.log).map { $0["reason"] as? String } == ["inactive"])
     }
 
     @Test("applySync with zero latency targets trackTime + elapsed")
@@ -1981,6 +2057,7 @@ struct PlaybackCoordinatorTests {
         coordinator.apply(.watchDownload(WatchDownloadEvent(kind: .fingerprint, phase: .done, sha256: "fp-sha", attempt: 0, bytes: 2048, seconds: 30, source: .phone)))
         coordinator.apply(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .nomatch, listenSeconds: 600)))
         coordinator.noteFileTransfer(.init(kind: .fingerprint, phase: .queued, sha256: "fp-sha", bytes: 2048))
+        #expect(!coordinator.autoSync(sessionID: UUID(), trackTime: 3, matchDate: Date(), sha256: "fp-sha", listenID: testListenID, sentAt: Date()))
         #expect(log.currentFileURL == nil)
 
         try await coordinator.startSession(
@@ -1991,7 +2068,8 @@ struct PlaybackCoordinatorTests {
         )
 
         let lines = try Self.readJSONLines(try #require(log.currentFileURL))
-        #expect(lines.prefix(4).map { $0["event"] as? String } == ["session", "download", "listen", "transfer"])
+        #expect(lines.prefix(5).map { $0["event"] as? String } == ["session", "download", "listen", "transfer", "syncDrop"])
+        #expect(lines[4]["reason"] as? String == "inactive")
         #expect(lines[1]["source"] as? String == "phone")
         #expect(lines[1]["pos"] == nil)
         #expect(lines[2]["phase"] as? String == "nomatch")
