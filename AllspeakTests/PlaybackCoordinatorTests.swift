@@ -1846,9 +1846,9 @@ struct PlaybackCoordinatorTests {
         #expect(undo["shift"] as? Double == -1)
         let seek = try #require(records.last)
         #expect(seek["source"] as? String == "sync")
-        let from = try #require(seek["from"] as? Double)
+        let undoPos = try #require(undo["pos"] as? Double)
         let time = try #require(seek["time"] as? Double)
-        #expect(abs(from - 1 - time) < 0.01)
+        #expect(abs(undoPos - 1 - time) < 0.002)
         #expect(!fixture.coordinator.undoSync(sessionID: sessionID))
     }
 
@@ -1871,9 +1871,9 @@ struct PlaybackCoordinatorTests {
         let undo = try #require(records.first { $0["event"] as? String == "correction" && $0["phase"] as? String == "undo" })
         #expect(undo["shift"] as? Double == -1)
         let seek = try #require(records.last { $0["event"] as? String == "seek" })
-        let from = try #require(seek["from"] as? Double)
+        let undoPos = try #require(undo["pos"] as? Double)
         let time = try #require(seek["time"] as? Double)
-        #expect(abs(from - 1 - time) < 0.01)
+        #expect(abs(undoPos - 1 - time) < 0.002)
     }
 
     @Test("autoSync on a paused player and Undo with nothing to undo are refused")
