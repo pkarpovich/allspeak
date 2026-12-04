@@ -1,6 +1,44 @@
 import Foundation
 
 struct PlaybackSnapshot: Sendable, Equatable, Codable {
+    // Auto-sync moves the dub by playing it faster or slower for a while instead
+    // of jumping, so no speech is skipped or repeated.
+    struct Correction: Sendable, Equatable, Codable {
+        static let step = 0.2
+
+        let shift: Double
+        let rate: Double
+        let endsAt: Date
+
+        init(shift: Double, rate: Double, endsAt: Date) {
+            self.shift = shift
+            self.rate = rate
+            self.endsAt = endsAt
+        }
+
+        init(shift: Double, startedAt: Date) {
+            let rate = 1 + (shift < 0 ? -Self.step : Self.step)
+            self.init(shift: shift, rate: rate, endsAt: startedAt.addingTimeInterval(abs(shift) / Self.step))
+        }
+
+        var duration: TimeInterval { abs(shift) / abs(rate - 1) }
+        var startedAt: Date { endsAt.addingTimeInterval(-duration) }
+
+        func applied(at now: Date) -> Double {
+            (rate - 1) * min(max(now.timeIntervalSince(startedAt), 0), duration)
+        }
+
+        func remaining(at now: Date) -> Double {
+            shift - applied(at: now)
+        }
+
+        // A correction stopped early, as if it had been asked for only the part
+        // it applied, so an Undo later takes back that part and no more.
+        func stopped(at now: Date) -> Correction {
+            Correction(shift: applied(at: now), rate: rate, endsAt: now)
+        }
+    }
+
     let sessionID: UUID
     let revision: Int
     let currentTime: Double
@@ -13,6 +51,7 @@ struct PlaybackSnapshot: Sendable, Equatable, Codable {
     // the watch Crown can start from - and stay in sync with - the one true
     // volume, including changes made via side buttons or the AirPods stem.
     let volume: Float?
+    let correction: Correction?
 
     init(
         sessionID: UUID,
@@ -23,7 +62,8 @@ struct PlaybackSnapshot: Sendable, Equatable, Codable {
         isPlaying: Bool,
         serverDate: Date,
         activeTrackID: UUID? = nil,
-        volume: Float? = nil
+        volume: Float? = nil,
+        correction: Correction? = nil
     ) {
         self.sessionID = sessionID
         self.revision = revision
@@ -34,10 +74,11 @@ struct PlaybackSnapshot: Sendable, Equatable, Codable {
         self.serverDate = serverDate
         self.activeTrackID = activeTrackID
         self.volume = volume
+        self.correction = correction
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionID, revision, currentTime, duration, currentIndex, isPlaying, serverDate, activeTrackID, volume
+        case sessionID, revision, currentTime, duration, currentIndex, isPlaying, serverDate, activeTrackID, volume, correction
     }
 
     init(from decoder: any Decoder) throws {
@@ -51,6 +92,7 @@ struct PlaybackSnapshot: Sendable, Equatable, Codable {
         self.serverDate = try container.decode(Date.self, forKey: .serverDate)
         self.activeTrackID = try container.decodeIfPresent(UUID.self, forKey: .activeTrackID)
         self.volume = try container.decodeIfPresent(Float.self, forKey: .volume)
+        self.correction = try container.decodeIfPresent(Correction.self, forKey: .correction)
     }
 
     static let empty = PlaybackSnapshot(
@@ -62,6 +104,7 @@ struct PlaybackSnapshot: Sendable, Equatable, Codable {
         isPlaying: false,
         serverDate: Date(timeIntervalSince1970: 0),
         activeTrackID: nil,
-        volume: nil
+        volume: nil,
+        correction: nil
     )
 }

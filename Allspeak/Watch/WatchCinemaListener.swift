@@ -57,11 +57,9 @@ final class WatchCinemaListener: CinemaListening {
     }
 
     private let catalogURL: URL
-    private let continuous: Bool
     private let audioSession: any WatchListeningAudioSession
     private let capture: any ListenCapture
     private let makeMatcher: StreamMatcherFactory
-    private let timeout: Duration
     private let requestMicPermission: @MainActor () async -> Bool
     private let permissionPrompts: @MainActor () -> Bool
     private let foreground: Foreground
@@ -74,26 +72,21 @@ final class WatchCinemaListener: CinemaListening {
     private var sessionActivated = false
     private var captureStarted = false
     private var preparation: Task<Void, Never>?
-    private var timeoutTask: Task<Void, Never>?
 
     init(
         catalogURL: URL,
-        continuous: Bool = false,
         audioSession: any WatchListeningAudioSession = SystemWatchListeningAudioSession(),
         capture: any ListenCapture = EngineInputCapture(),
         makeMatcher: @escaping StreamMatcherFactory = ShazamWindowMatcher.make,
-        timeout: Duration = ListenEvent.timeout,
         requestMicPermission: @escaping @MainActor () async -> Bool = { await AVAudioApplication.requestRecordPermission() },
         permissionPrompts: @escaping @MainActor () -> Bool = { AVAudioApplication.shared.recordPermission == .undetermined },
         foreground: Foreground = .live,
         now: @escaping () -> Date = { Date() }
     ) {
         self.catalogURL = catalogURL
-        self.continuous = continuous
         self.audioSession = audioSession
         self.capture = capture
         self.makeMatcher = makeMatcher
-        self.timeout = timeout
         self.requestMicPermission = requestMicPermission
         self.permissionPrompts = permissionPrompts
         self.foreground = foreground
@@ -106,9 +99,6 @@ final class WatchCinemaListener: CinemaListening {
         self.onEvent = onEvent
         startedAt = now()
         emit(.started)
-        if !continuous {
-            startTimeout()
-        }
         preparation = Task { [weak self] in
             await self?.prepare()
         }
@@ -170,29 +160,16 @@ final class WatchCinemaListener: CinemaListening {
         captureStarted = true
     }
 
-    private func startTimeout() {
-        let timeout = timeout
-        timeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: timeout)
-            guard !Task.isCancelled else { return }
-            self?.finish(.timedOut)
-        }
-    }
-
     private func handle(_ outcome: ListenMatcherOutcome) {
         guard state == .running else { return }
         switch outcome {
         case .found(let candidates, let matchDate, let compute):
             guard let match = FingerprintMatch.make(candidates: candidates, matchDate: matchDate) else { return }
-            if continuous {
-                emit(.matched(match), compute: compute)
-            } else {
-                finish(.matched(match), compute: compute)
-            }
+            emit(.matched(match), compute: compute)
         case .notFound(let error, let compute):
             if let error {
                 finish(.failed(error))
-            } else if continuous {
+            } else {
                 emit(.noMatch, compute: compute)
             }
         }
@@ -203,8 +180,6 @@ final class WatchCinemaListener: CinemaListening {
         state = .finished
         preparation?.cancel()
         preparation = nil
-        timeoutTask?.cancel()
-        timeoutTask = nil
         if captureStarted {
             capture.stop()
             captureStarted = false

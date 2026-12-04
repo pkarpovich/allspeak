@@ -28,6 +28,8 @@ enum Tokens {
         static let listen            = "waveform"
         static let done              = "checkmark.circle.fill"
         static let flag              = "flag"
+        static let undo              = "arrow.uturn.backward"
+        static let inSync            = "checkmark.circle"
     }
 }
 

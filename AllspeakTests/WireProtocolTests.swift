@@ -30,8 +30,6 @@ struct WireProtocolTests {
         WatchCommand.syncMark(SyncMark(eventDate: Date(timeIntervalSince1970: 1_000_000.5), position: 4321.25)),
         WatchCommand.watchState(WatchStateEvent(kind: .app, state: "inactive", eventDate: Date(timeIntervalSince1970: 1_000_001.25))),
         WatchCommand.watchState(WatchStateEvent(kind: .runtime, state: "didInvalidate:suppressedBySystem", eventDate: Date(timeIntervalSince1970: 1_000_002))),
-        WatchCommand.startListening(listenID: testListenID),
-        WatchCommand.cancelListening(listenID: testListenID),
         WatchCommand.requestSession,
         WatchCommand.requestFile(kind: .fingerprint, sha256: "885815be"),
         WatchCommand.watchDownload(WatchDownloadEvent(kind: .fingerprint, phase: .done, sha256: "885815be", attempt: 0, bytes: 3_220_498, seconds: 41, source: .phone)),
@@ -62,6 +60,9 @@ struct WireProtocolTests {
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000001")!, trackTime: 612.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.25), source: .phone, sha256: "abc123"),
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000002")!, trackTime: 30, matchDate: Date(timeIntervalSince1970: 1_700_000_000), source: .watch, sha256: "def456"),
         WatchCommand.applySync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000003")!, trackTime: 45, matchDate: Date(timeIntervalSince1970: 1_700_000_000), source: .watch, sha256: "def456", listenID: testListenID),
+        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000004")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: testListenID),
+        WatchCommand.autoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000005")!, trackTime: 47.5, matchDate: Date(timeIntervalSince1970: 1_700_000_000.5), sha256: "def456", listenID: nil),
+        WatchCommand.undoSync(sessionID: UUID(uuidString: "5E7A1C2B-0000-4000-8000-000000000006")!),
     ])
     func watchCommandRoundTrip(command: WatchCommand) throws {
         let plist = try command.toPropertyList()
@@ -160,6 +161,23 @@ struct WireProtocolTests {
         #expect(decoded.volume == 0.62)
     }
 
+    @Test("PlaybackSnapshot round-trips a running correction")
+    func playbackSnapshotCorrectionRoundTrip() throws {
+        let correction = PlaybackSnapshot.Correction(shift: -1.5, startedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let snapshot = PlaybackSnapshot(
+            sessionID: UUID(),
+            revision: 1,
+            currentTime: 1.0,
+            duration: 10.0,
+            currentIndex: 0,
+            isPlaying: true,
+            serverDate: Date(timeIntervalSince1970: 1_700_000_001),
+            correction: correction
+        )
+        let decoded = try PlaybackSnapshot(propertyList: try snapshot.toPropertyList())
+        #expect(decoded.correction == correction)
+    }
+
     @Test("PlaybackSnapshot decodes a payload without volume (older phone build)")
     func playbackSnapshotMissingVolume() throws {
         let snapshot = PlaybackSnapshot(
@@ -173,6 +191,7 @@ struct WireProtocolTests {
         )
         let decoded = try PlaybackSnapshot(propertyList: try snapshot.toPropertyList())
         #expect(decoded.volume == nil)
+        #expect(decoded.correction == nil)
     }
 
     @Test("SessionMetadata round-trips via property list")
@@ -309,6 +328,15 @@ struct WireProtocolTests {
         #expect(decoded.serverDate == anchor)
     }
 
+    @Test("SessionMetadata round-trips a running correction and decodes nil without one")
+    func sessionMetadataCorrectionRoundTrip() throws {
+        let correction = PlaybackSnapshot.Correction(shift: 2.5, startedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let meta = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1, correction: correction)
+        #expect(try SessionMetadata(propertyList: try meta.toPropertyList()).correction == correction)
+        let plain = SessionMetadata(sessionID: UUID(), revision: 1, title: "T", duration: 10, cueCount: 0, isPlaying: true, currentTime: 1)
+        #expect(try SessionMetadata(propertyList: try plain.toPropertyList()).correction == nil)
+    }
+
     @Test("SessionMetadata decodes a payload without serverDate (older phone build)")
     func sessionMetadataMissingServerDate() throws {
         let meta = SessionMetadata(
@@ -352,10 +380,8 @@ struct WireProtocolTests {
 
     private static let listenDate = Date(timeIntervalSince1970: 1_700_000_000.5)
 
-    @Test("ListenUpdate round-trips via property list with and without optional fields", arguments: [
-        ListenUpdate(listenID: testListenID, source: .phone, phase: .start, listenSeconds: 0),
-        ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 612.5, matchDate: listenDate, chunkStart: 600, listenSeconds: 23.25),
-        ListenUpdate(listenID: testListenID, source: .phone, phase: .timeout, listenSeconds: 120),
+    @Test("ListenUpdate round-trips inside a listenEvent command with and without optional fields", arguments: [
+        ListenUpdate(listenID: testListenID, source: .watch, phase: .start, listenSeconds: 0),
         ListenUpdate(listenID: testListenID, source: .watch, phase: .failed, listenSeconds: 1, error: "no built-in mic"),
         ListenUpdate(listenID: testListenID, source: .watch, phase: .nomatch, listenSeconds: 15, compute: 0.125),
         ListenUpdate(
@@ -364,16 +390,12 @@ struct WireProtocolTests {
         ),
         ListenUpdate(listenID: testListenID, source: .watch, phase: .prompt, trackTime: 373.5, matchDate: listenDate, chunkStart: 366.41, listenSeconds: 357, watchDelta: -4.5),
         ListenUpdate(listenID: testListenID, source: .watch, phase: .dismiss, trackTime: 373.5, matchDate: listenDate, chunkStart: 366.41, listenSeconds: 362, watchDelta: -4.5),
+        ListenUpdate(listenID: testListenID, source: .watch, phase: .correct, trackTime: 373.5, matchDate: listenDate, chunkStart: 366.41, listenSeconds: 357, watchDelta: 2.5),
+        ListenUpdate(listenID: testListenID, source: .watch, phase: .undo, listenSeconds: 400),
     ])
     func listenUpdateRoundTrip(update: ListenUpdate) throws {
-        let plist = try update.toPropertyList()
-        #expect(plist[WirePayloadKey.kind] as? String == WirePayloadKind.listenUpdate.rawValue)
-        #expect(try ListenUpdate(propertyList: plist) == update)
-    }
-
-    @Test("a prompt or dismiss update is no listener event", arguments: [ListenUpdate.Phase.prompt, .dismiss])
-    func suggestionUpdatesAreNotListenerEvents(phase: ListenUpdate.Phase) {
-        #expect(ListenUpdate(listenID: testListenID, source: .watch, phase: phase, trackTime: 1, matchDate: Self.listenDate, listenSeconds: 2).event == nil)
+        let decoded = try WatchCommand(propertyList: try WatchCommand.listenEvent(update).toPropertyList())
+        #expect(decoded == .listenEvent(update))
     }
 
     @Test("ListenUpdate built from an event carries its compute time")
@@ -384,46 +406,28 @@ struct WireProtocolTests {
 
     @Test("ListenUpdate omits nil optional fields from the JSON payload")
     func listenUpdateOmitsNilFields() throws {
-        let plist = try ListenUpdate(listenID: testListenID, source: .phone, phase: .cancel, listenSeconds: 3).toPropertyList()
+        let plist = try WatchCommand.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .cancel, listenSeconds: 3)).toPropertyList()
         let data = try #require(plist[WirePayloadKey.payload] as? Data)
-        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let command = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let json = try #require(command["update"] as? [String: Any])
         #expect(Set(json.keys) == ["listenID", "source", "phase", "listenSeconds"])
         #expect(json["phase"] as? String == "cancel")
-        #expect(json["source"] as? String == "phone")
+        #expect(json["source"] as? String == "watch")
     }
 
-    @Test("ListenUpdate rejects a snapshot payload")
-    func listenUpdateRejectsWrongKind() throws {
-        let plist: [String: Any] = [
-            WirePayloadKey.kind: WirePayloadKind.snapshot.rawValue,
-            WirePayloadKey.payload: Data(),
-        ]
-        #expect(throws: WireCodingError.kindMismatch) {
-            _ = try ListenUpdate(propertyList: plist)
-        }
-    }
-
-    @Test("ListenUpdate maps every listener event to a phase and back", arguments: [
-        ListenEvent(phase: .started, listenSeconds: 0),
-        ListenEvent(phase: .matched(FingerprintMatch(trackTime: 612.5, matchDate: listenDate, chunkStart: 600)), listenSeconds: 12),
-        ListenEvent(phase: .noMatch, listenSeconds: 5),
-        ListenEvent(phase: .timedOut, listenSeconds: 120),
-        ListenEvent(phase: .cancelled, listenSeconds: 7),
-        ListenEvent(phase: .interrupted, listenSeconds: 9),
-        ListenEvent(phase: .failed("mic permission"), listenSeconds: 0),
+    @Test("ListenUpdate maps every listener event to its phase", arguments: [
+        (ListenEvent(phase: .started, listenSeconds: 0), ListenUpdate.Phase.start),
+        (ListenEvent(phase: .matched(FingerprintMatch(trackTime: 612.5, matchDate: listenDate, chunkStart: 600)), listenSeconds: 12), .match),
+        (ListenEvent(phase: .noMatch, listenSeconds: 5), .nomatch),
+        (ListenEvent(phase: .timedOut, listenSeconds: 120), .timeout),
+        (ListenEvent(phase: .cancelled, listenSeconds: 7), .cancel),
+        (ListenEvent(phase: .interrupted, listenSeconds: 9), .interrupted),
+        (ListenEvent(phase: .failed("mic permission"), listenSeconds: 0), .failed),
     ])
-    func listenUpdateEventMapping(event: ListenEvent) throws {
+    func listenUpdateEventMapping(event: ListenEvent, phase: ListenUpdate.Phase) {
         let update = ListenUpdate(listenID: testListenID, source: .watch, event: event)
-        #expect(update.source == .watch)
-        #expect(update.event == event)
-        let decoded = try ListenUpdate(propertyList: try update.toPropertyList())
-        #expect(decoded.event == event)
-    }
-
-    @Test("a match update without trackTime or matchDate has no event")
-    func listenUpdateMatchWithoutFields() {
-        #expect(ListenUpdate(listenID: testListenID, source: .phone, phase: .match, trackTime: 10, listenSeconds: 1).event == nil)
-        #expect(ListenUpdate(listenID: testListenID, source: .phone, phase: .match, matchDate: Self.listenDate, listenSeconds: 1).event == nil)
+        #expect(update.phase == phase)
+        #expect(update.listenSeconds == event.listenSeconds)
     }
 
     @Test("ListenUpdate phase raw values are the wire strings")

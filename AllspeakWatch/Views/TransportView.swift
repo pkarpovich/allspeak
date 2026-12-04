@@ -278,7 +278,7 @@ struct TransportView: View {
             snapshot: client.lastSnapshot,
             metadata: client.metadata
         ) {
-            return WatchSessionClient.interpolatedTime(anchor: anchor, now: date)
+            return WatchSessionClient.interpolatedTime(anchor: anchor, now: date, correction: client.runningCorrection)
         }
         return client.metadata?.currentTime ?? 0
     }

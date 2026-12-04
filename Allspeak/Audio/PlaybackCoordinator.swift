@@ -73,15 +73,11 @@ final class PlaybackCoordinator {
         let output = session.currentRoute.outputs.first
         return (output?.portType.rawValue ?? "", output?.portName ?? "", session.outputLatency)
     }
-    var makeListener: @MainActor (URL) -> any CinemaListening = { PhoneCinemaListener(catalogURL: $0) }
-    var sendListenUpdate: @MainActor (ListenUpdate) -> Void = { update in
-        #if os(iOS)
-        WatchSessionHost.shared.sendListenUpdate(update)
-        #endif
-    }
     var now: () -> Date = { Date() }
-    private var listener: (any CinemaListening)?
-    private var listenID = UUID()
+    private(set) var correction: PlaybackSnapshot.Correction?
+    private var lastCorrection: PlaybackSnapshot.Correction?
+    private var correctionListenID: UUID?
+    private var correctionEnd: Task<Void, Never>?
 
     init() {}
 
@@ -445,6 +441,8 @@ final class PlaybackCoordinator {
         }
 
         if let selectedTrack, previousActiveTrackID != selectedTrack.trackID {
+            cancelCorrection()
+            lastCorrection = nil
             let capturedTime = controller.livePosition
             let wasPlaying = controller.isPlaying
             let cues = controller.subtitles
@@ -480,7 +478,6 @@ final class PlaybackCoordinator {
         }
 
         let dir = storage.sessionDir(for: sessionUUID)
-        let previousFingerprint = fingerprint
         let sidecar = try? CatalogSidecar.load(from: dir)
         fingerprint = Self.loadFingerprint(
             sidecar: sidecar,
@@ -488,9 +485,6 @@ final class PlaybackCoordinator {
             storage: storage
         )
         catalogSource = Self.catalogSource(sidecar: sidecar)
-        if fingerprint != previousFingerprint {
-            cancelListening()
-        }
         let srtURL = dir.appendingPathComponent(snap.srtFilename)
         var cuesChanged = false
         if let srtText = try? SRTParser.read(at: srtURL) {
@@ -550,6 +544,8 @@ final class PlaybackCoordinator {
             throw SwitchError.noActiveSession
         }
 
+        cancelCorrection()
+        lastCorrection = nil
         let capturedTime = controller.livePosition
         let wasPlaying = controller.isPlaying
         let cues = controller.subtitles
@@ -605,7 +601,7 @@ final class PlaybackCoordinator {
     }
 
     func endSession() {
-        cancelListening()
+        cancelCorrection()
         loadGeneration += 1
         monitor?.stop()
         monitor = nil
@@ -656,7 +652,8 @@ final class PlaybackCoordinator {
             isPlaying: controller.isPlaying,
             serverDate: Date(),
             activeTrackID: activeTrackID,
-            volume: systemVolumeReader()
+            volume: systemVolumeReader(),
+            correction: correction
         )
     }
 
@@ -675,7 +672,8 @@ final class PlaybackCoordinator {
             serverDate: Date(),
             fingerprintSHA: fingerprint?.sha256,
             catalogID: catalogSource?.catalogID,
-            subtitleSHA: catalogSource?.subtitleSHA
+            subtitleSHA: catalogSource?.subtitleSHA,
+            correction: correction
         )
     }
 
@@ -720,6 +718,7 @@ final class PlaybackCoordinator {
 
     func pause() {
         guard let controller else { return }
+        cancelCorrection()
         controller.pause()
         diagnostics.log(.pause(pos: controller.livePosition))
     }
@@ -735,6 +734,8 @@ final class PlaybackCoordinator {
 
     func skip(by seconds: TimeInterval, source: DiagnosticsEvent.Source = .phone) {
         guard let controller else { return }
+        cancelCorrection()
+        lastCorrection = nil
         let from = controller.livePosition
         controller.skip(by: seconds)
         diagnostics.log(.skip(seconds: seconds, source: source, from: from, to: controller.currentTime))
@@ -742,6 +743,8 @@ final class PlaybackCoordinator {
 
     func seek(to time: TimeInterval, source: DiagnosticsEvent.Source = .phone) {
         guard let controller else { return }
+        cancelCorrection()
+        lastCorrection = nil
         let from = controller.livePosition
         let cue = controller.subtitles.firstIndex { abs($0.start - time) <= 0.001 }
         controller.seek(to: time)
@@ -788,16 +791,16 @@ final class PlaybackCoordinator {
             }
         case .setVolume(let value):
             controller?.setVolume(value)
-        case .startListening(let listenID):
-            startListening(listenID: listenID)
-        case .cancelListening(let listenID):
-            cancelListening(listenID: listenID)
         case .requestSession, .requestFile:
             break
         case .listenEvent(let update):
             noteWatchListenEvent(update)
         case .applySync(let sessionID, let trackTime, let matchDate, let source, let sha256, let listenID):
             applySync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, source: source, sha256: sha256, listenID: listenID)
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
+            autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID)
+        case .undoSync(let sessionID):
+            undoSync(sessionID: sessionID)
         case .watchDownload(let event):
             noteWatchDownload(event)
         case .watchSamples(let telemetry):
@@ -809,43 +812,6 @@ final class PlaybackCoordinator {
         case .watchState(let event):
             noteWatchState(event)
         }
-    }
-
-    func startListening(listenID: UUID) {
-        guard listener == nil || self.listenID != listenID else { return }
-        listener?.cancel()
-        self.listenID = listenID
-        guard controller != nil else {
-            sendListenUpdate(ListenUpdate(listenID: listenID, source: .phone, phase: .failed, listenSeconds: 0, error: "no session"))
-            return
-        }
-        guard !isInBackground else {
-            let update = ListenUpdate(listenID: listenID, source: .phone, phase: .failed, listenSeconds: 0, error: "in background")
-            logListen(update, source: .phone)
-            sendListenUpdate(update)
-            return
-        }
-        guard let fingerprint else {
-            let update = ListenUpdate(listenID: listenID, source: .phone, phase: .failed, listenSeconds: 0, error: "no fingerprint")
-            logListen(update, source: .phone)
-            sendListenUpdate(update)
-            return
-        }
-        let listener = makeListener(fingerprint.url)
-        self.listener = listener
-        listener.start { [weak self, weak listener] event in
-            guard let self, let listener, self.listener === listener else { return }
-            self.handlePhoneListenEvent(event)
-        }
-    }
-
-    func cancelListening() {
-        listener?.cancel()
-    }
-
-    func cancelListening(listenID: UUID) {
-        guard self.listenID == listenID else { return }
-        cancelListening()
     }
 
     func noteWatchDownload(_ event: WatchDownloadEvent) {
@@ -895,7 +861,6 @@ final class PlaybackCoordinator {
 
     @discardableResult
     func applySync(sessionID: UUID, trackTime: Double, matchDate: Date, source: ListenSource, sha256: String, listenID appliedListenID: UUID? = nil) -> Bool {
-        cancelListening()
         guard let controller, sessionUUID == sessionID, fingerprint?.sha256 == sha256 else { return false }
         let now = self.now()
         let latency = routeReader().latency
@@ -903,7 +868,7 @@ final class PlaybackCoordinator {
         let pos = controller.livePosition
         let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: latency)
         diagnostics.log(.listen(DiagnosticsEvent.Listen(
-            listenID: appliedListenID ?? listenID,
+            listenID: appliedListenID,
             source: source,
             phase: .apply,
             trackTime: trackTime,
@@ -920,16 +885,64 @@ final class PlaybackCoordinator {
         return true
     }
 
-    private func handlePhoneListenEvent(_ event: ListenEvent) {
-        switch event.phase {
-        case .started, .noMatch:
-            break
-        case .matched, .timedOut, .cancelled, .interrupted, .failed:
-            listener = nil
+    // Moves the dub to the matched position by playing it at 1.2x or 0.8x until
+    // the shift is made up, so no speech is skipped or repeated. A new match
+    // replaces the rest of a running correction.
+    @discardableResult
+    func autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?) -> Bool {
+        guard let controller, controller.isPlaying, sessionUUID == sessionID, fingerprint?.sha256 == sha256 else { return false }
+        let now = self.now()
+        let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: routeReader().latency)
+        let pos = controller.livePosition
+        let next = PlaybackSnapshot.Correction(shift: target - pos, startedAt: now)
+        let phase: DiagnosticsEvent.CorrectionPhase = correction == nil ? .start : .replace
+        correctionEnd?.cancel()
+        correction = next
+        lastCorrection = next
+        correctionListenID = listenID
+        controller.setRate(Float(next.rate))
+        diagnostics.log(.correction(phase: phase, shift: next.shift, rate: next.rate, pos: pos, listenID: listenID))
+        correctionEnd = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(next.duration))
+            guard !Task.isCancelled else { return }
+            self?.finishCorrection()
         }
-        let update = ListenUpdate(listenID: listenID, source: .phone, event: event)
-        logListen(update, source: .phone)
-        sendListenUpdate(update)
+        return true
+    }
+
+    func finishCorrection() {
+        guard let controller, let correction else { return }
+        controller.setRate(1)
+        self.correction = nil
+        correctionEnd = nil
+        diagnostics.log(.correction(phase: .done, shift: correction.shift, rate: 1, pos: controller.livePosition, listenID: correctionListenID))
+    }
+
+    // Undo puts the dub where it would be without the last correction, with a
+    // jump: a false shift must go away at once, not over another few seconds.
+    @discardableResult
+    func undoSync(sessionID: UUID) -> Bool {
+        guard let controller, sessionUUID == sessionID, let last = lastCorrection else { return false }
+        let applied = last.applied(at: now())
+        stopCorrection()
+        let pos = controller.livePosition
+        diagnostics.log(.correction(phase: .undo, shift: -applied, rate: 1, pos: pos, listenID: correctionListenID))
+        seek(to: pos - applied, source: .sync)
+        return true
+    }
+
+    private func cancelCorrection() {
+        guard let controller, let correction else { return }
+        lastCorrection = lastCorrection?.stopped(at: now())
+        stopCorrection()
+        diagnostics.log(.correction(phase: .cancel, shift: correction.shift, rate: 1, pos: controller.livePosition, listenID: correctionListenID))
+    }
+
+    private func stopCorrection() {
+        correctionEnd?.cancel()
+        correctionEnd = nil
+        correction = nil
+        controller?.setRate(1)
     }
 
     private func logListen(_ update: ListenUpdate, source: ListenSource) {
@@ -968,6 +981,8 @@ final class PlaybackCoordinator {
         case .failed: return .failed
         case .prompt: return .prompt
         case .dismiss: return .dismiss
+        case .correct: return .correct
+        case .undo: return .undo
         }
     }
 

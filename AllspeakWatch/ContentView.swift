@@ -35,17 +35,6 @@ struct ContentView: View {
             guard !shows, selection == .listen else { return }
             selection = .currentLine
         }
-        .onChange(of: client.listenPanel.isListening) { _, listening in
-            guard listening, showsListen else { return }
-            selection = .listen
-        }
-        .onChange(of: client.listenPanel.outcome) { _, outcome in
-            switch outcome {
-            case .matched: haptics.play(.success)
-            case .noMatch: haptics.play(.failure)
-            case nil: break
-            }
-        }
         .onChange(of: client.autoListen.suggestion) { previous, suggestion in
             guard suggestion != nil else {
                 if previous != nil, selection == .listen {

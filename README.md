@@ -84,100 +84,70 @@ sound, see below.
 A catalog session can carry an optional ShazamKit fingerprint (a
 `.shazamcatalog` built on the Mac from the music and effects of the same RU
 track, in 600 s chunks with 30 s overlap; each chunk's media item has
-`subtitle = "abs_start=<seconds>"`). When it does, the watch shows a `Listen`
-page right after the transport page. There is no listening UI on the phone and
-no automatic or background listening.
+`subtitle = "abs_start=<seconds>"`). When it does, the watch shows an `Auto-sync`
+page right after the transport page (see "Auto-sync" below). There is no listening UI on the phone.
 
-- The Listen page shows the film position and the time left, like the
-  transport page.
-- One tap on `Listen` starts two independent listeners at once: the phone's
-  built-in mic and the watch mic. The page shows a status line per source
-  (`Phone: listening 0:23`, `Watch: no match`, `interrupted`, `error: ...`)
-  and a `Stop` button.
+Only the watch listens: the phone's listener, its microphone permission and the one-tap `Listen` were removed with auto-sync.
+
 - The watch keeps listening after the screen drops to Always On or the wrist
   goes down: the watch app declares the `audio` background mode
-  (`UIBackgroundModes`), and a recording started by the tap in the foreground
-  may continue in the background. Only the 120 s timeout, a match, `Stop` or a
-  ShazamKit error end it.
-- The first match from either source shows a card with the offset
-  (`+2.4 s`), the source, and `Apply` / `Cancel`, with the success haptic on
-  any watch page. When every source ends without a match (and none was stopped
-  by the user) the watch plays the failure haptic. watchOS ties a sound to every
-  haptic and only the watch's silent mode mutes it (a Shortcuts automation on
-  the cinema Focus can turn it on); no haptic plays while the app is in the
-  background. The
-  watch computes the offset as `(trackTime + (now - matchDate)) - position`,
-  where `trackTime = abs_start + predictedCurrentMatchOffset`.
-- `Apply` stops both listeners and sends
-  `applySync(sessionID:trackTime:matchDate:source:sha256:)`. The phone seeks to
-  `trackTime + (now - matchDate) + outputLatency` with the `sync` source only
-  while `sessionID` is still the active session and `sha256` its fingerprint,
-  starting a paused player since the film kept running; otherwise it replies
-  with an empty snapshot. The watch shows `Done` only
-  when the reply snapshot belongs to the same session.
-- Each listener stops on its first match, after 120 s, or on `Stop`. A
-  ShazamKit `matchAttemptFailed` (code 202) is treated as "no match yet" and
-  listening goes on. Both listeners record with their own `AVAudioEngine` input
-  tap and hand the buffers to `ShazamWindowMatcher`: every 3 s of audio it
-  builds a signature of the newest 12 s (less at the start, so the first
-  attempt comes after 3 s) and matches it with `SHSession.match`, one attempt
-  at a time, so a slow attempt makes the next ones skip instead of queue.
+  (`UIBackgroundModes`), and a recording started in the foreground may continue
+  in the background.
+- The watch computes a shift as `(trackTime + (now - matchDate)) - position`,
+  where `trackTime = abs_start + predictedCurrentMatchOffset`. watchOS ties a
+  sound to every haptic and only the watch's silent mode mutes it (a Shortcuts
+  automation on the cinema Focus can turn it on); no haptic plays while the app
+  is in the background.
+- A ShazamKit `matchAttemptFailed` (code 202) is treated as "no match yet" and
+  listening goes on. The watch records with its own `AVAudioEngine` input tap
+  and hands the buffers to `ShazamWindowMatcher`: every 3 s of audio it builds
+  a signature of the newest 12 s (less at the start, so the first attempt comes
+  after 3 s) and matches it with `SHSession.match`, one attempt at a time, so a
+  slow attempt makes the next ones skip instead of queue.
   `SHSession.matchStreamingBuffer` is not used: with a custom catalog it dies
   with SIGBUS on the 16th consecutive window without a match (192 s) when the
   buffers are 8192 frames at 48 kHz, which is what the watch tap delivers
   (three watch crashes at Godzilla, 2026-11-10), whatever the stack size.
-  The watch's audio session is `.record`. A recording on watchOS
-  can only start while the app is active, so a watch listen started right
-  after the first microphone prompt waits for the app to become active, and any
-  other start in Always On ends as `interrupted`. Both listeners stop as
-  `interrupted` when an audio interruption (a call, Siri) begins.
-- A phone result that arrives while the watch is unreachable (wrist down) is
-  held on the phone and re-sent when the watch becomes reachable again. If the
-  phone never answers, the watch marks it `no match` 15 s after the
-  phone's own timeout. If `Apply` cannot reach the phone, the card returns
-  so it can be retried.
-- Both apps ask for microphone access the first time `Listen` is tapped. The
-  phone is usually locked in a pocket at that point, so do the first tap at
-  home with Allspeak open on the phone and grant both prompts. A refused
-  permission shows as `error: mic permission` for that source.
-- iOS does not let an app start recording in the background, so while the
-  phone app is in the background (locked phone in a pocket) the phone source
-  fails at once with `in background` and never touches the audio session;
-  switching the category made the dub drop out for a moment.
-- The phone listener uses `SHSession` with its own `AVAudioEngine` input tap.
-  While listening the audio session is `.playAndRecord` / `.default` with
-  options exactly `[.allowBluetoothA2DP]` and the built-in mic as preferred
-  input, so AirPods keep playing over A2DP instead of switching to the HFP mic.
-  The player keeps playing, and `.playback` / `.spokenAudio` is restored
-  afterwards.
+- The watch's audio session is `.record`. A recording on watchOS can only start
+  while the app is active, so a listen started right after the first
+  microphone prompt waits for the app to become active, and any other start in
+  Always On ends as `interrupted`. An audio interruption (a call, Siri) ends it
+  as `interrupted` too.
+- The watch asks for microphone access the first time auto-sync starts, so do
+  the first start at home. A refused permission shows as `stopped: mic permission`.
 - The watch gets the fingerprint together with the subtitle (see "Watch files").
-- Both sources write `listen` events to the phone's diagnostics log (the watch
-  reports its phases to the phone), so the logs show which mic matches better.
-  The watch queues its reports with `transferUserInfo`, so they survive a
-  stretch where the phone is unreachable (Always On, phone in pocket) and
-  arrive later in order.
+- The watch reports its listen phases to the phone's diagnostics log with
+  `transferUserInfo`, so they survive a stretch where the phone is unreachable
+  (Always On, phone in pocket) and arrive later in order.
 
 #### Listen all film
 
 The waveform circle between the ±3 s buttons on the watch transport screen
 (gold while on, tap again to stop) keeps the watch listener recording until
-`Stop`, a ShazamKit error, an audio interruption or the session ending, without
-the 120 s timeout and without the phone. While it runs the watch sends `requestSession` every 5 minutes, so a listen left on after the phone app died stops within 5 minutes: `sendMessage` starts the phone app, and it answers that it has no session. A paused session does not stop the listen. A listen that ended on its own
+`Stop`, a ShazamKit error, an audio interruption or the session ending. While it runs the watch sends `requestSession` every 5 minutes, so a listen left on after the phone app died stops within 5 minutes: `sendMessage` starts the phone app, and it answers that it has no session. A paused session does not stop the listen. A listen that ended on its own
 (interruption, error) starts again the next time the app becomes active; only
 `Stop` and a session change end it for good. Every match is reported as a watch `listen` event of one
 `listenID`, and every attempt without a match (one per 3 s of audio) as a `nomatch` event, so the
-log shows whether the matcher kept running with the wrist down. A match whose offset is over 1 s switches to the Listen page with
-`Apply` / `Dismiss` and the success haptic; a later match under 1 s clears it. After `Apply`, matches raise no prompt until the phone answers: until then the watch still has the old position and would ask for the same shift again.
+log shows whether the matcher kept running with the wrist down. A match whose offset is over 1 s is a shift; what happens to it is in "Auto-sync" below. After `Apply` or a correction, matches are ignored until the phone answers: until then the watch still has the old position and would ask for the same shift again.
 When one match names several places of the film (overlapping chunks, or
 repeated music inside a scene), the watch takes the one nearest to the playing
 position and the `listen` line logs the `spread` between them.
 An offset over 3 s waits for a second match within 30 s whose track time
 advanced with the clock (within 2 s) before it is shown: repeated music inside
 a scene matches the wrong place of the film with a track time that stays put,
-and a match that disagrees drops the waiting one. Nothing is applied on its
-own; `Apply` and the Action button send the usual `applySync`. Telemetry
+and a match that disagrees drops the waiting one. Telemetry
 samples go to the phone in batches of 12 (one minute) instead of once at the
 end.
+
+#### Auto-sync
+
+Listen all film corrects the dub on its own. A shift from 1 to 10 s goes to the phone as `autoSync(sessionID:trackTime:matchDate:sha256:listenID:)`, with no prompt and no haptic. The phone does not jump: it plays the dub at 1.2x (dub behind the film) or 0.8x (dub ahead) until the shift is made up, 1 s of shift per 5 s, then goes back to 1x. So no speech is skipped or repeated. Pavel heard no difference at 0.8x-1.2x on a dialogue stretch, through `AVAudioPlayer`, which plays the dub. A new correction replaces the rest of a running one. A pause, seek, skip, apply or track switch stops it. The snapshot carries the running correction (`shift`, `rate`, `endsAt`), so the watch counts the faster or slower playback into its position, and compares a new match with the position where the running correction will end.
+
+A shift over 10 s stays a prompt: `Apply` / `Dismiss` with the success haptic, and `Apply` and the Action button send the usual `applySync`. Such a shift is almost always repeated audio in the film (+42 s on Wild Horse Nine) or the first sync after the ads.
+
+`Undo` sends `undoSync(sessionID:)`: the phone jumps to where the dub would be without the last correction (the part applied so far if it still runs). For 2 minutes after an undo every shift is a prompt, because false matches come in series (82 s on Wild Horse Nine).
+
+The page shows the film position, `In sync` with the last match and the last fix, or the running correction with its rate, the seconds left and a progress bar, with `Undo` and `Stop`. In Always On, which redraws an app at most once a minute, it shows the time left in large type and the sync state below it. With auto-sync off the page has one `Start` button.
 
 The watch records the hall itself instead of using `SHManagedSession`, which records in `shazamd`. With the daemon recording, the `audio` background mode did not keep the app running: in Always On the process froze for up to 44 s while the daemon kept recording, and the first 12 s block recorded after a freeze began was matched only at wake-up, so every match after a freeze was stale by the freeze minus 12 s (Runner, Clayface first run). With the app recording, the background mode keeps the process on its own capture, and a frozen process records nothing, so there is nothing stale to match. While the mode is on the watch also runs a `WKExtendedRuntimeSession` of the `physical-therapy` type (`WKBackgroundModes`), started on the tap and re-armed whenever the app becomes active; it lasts up to an hour and raising the wrist after it expires starts a new one.
 
@@ -187,8 +157,8 @@ The watch app exposes a `Listen` App Intent and an App Shortcut ("Listen with
 Allspeak") for the Action button on Apple Watch Ultra, usually through a
 shortcut that checks the current Focus. It runs with `supportedModes =
 .foreground(.immediate)` because the mic needs the app in front: a press starts
-listening when idle, applies a shown match, and is ignored while listening. The
-watch switches to the Listen page whenever a listen starts. App Shortcuts of the
+auto-sync when it is off and applies a shown prompt (a shift over 10 s) while it
+runs. App Shortcuts of the
 watch app run on the watch itself. The same intent is compiled into the iPhone
 app only so the iPhone Shortcuts editor offers it for an Action button shortcut
 (for example, one that branches on the current Focus); on the iPhone it does
@@ -224,14 +194,14 @@ Event types:
 - `watch` - watch reachability change, `reachable` (only while a session is
   open).
 - `hall` - cinema hall picked in the player.
-- `listen` - a cinema-listen phase: `listenID` (shared by the phone and the
-  watch listen of one attempt and by its `apply`; the watch sends it with `applySync`, so an apply from listen all film carries that run's id), `source` (phone or watch),
+- `listen` - a cinema-listen phase: `listenID` (one per run of listen all film; the watch sends it with `applySync` and `autoSync`, so an apply or a correction carries that run's id), `source` (watch; phone in logs from older builds),
   `phase` (`start`, `match`, `nomatch`, `timeout`, `cancel`, `interrupted`,
-  `failed`, `apply`, `prompt`, `dismiss`), `listenSec`, and `error` on failure. A watch `match` or `nomatch` carries `compute`, the seconds that attempt took (signature and catalog search). A watch `match` also carries `watchDelta`, the shift the watch computed when the match arrived (the phone's `delta` is computed when the line is delivered, which can be minutes later), and `alts`, the other candidates of that match as `[trackTime, chunk]` pairs. In listen all film `prompt` marks the moment a sync suggestion appears on the watch and `dismiss` the user rejecting it, both with the suggestion's `trackTime`, `chunk` and `watchDelta`. A match adds
+  `failed`, `apply`, `prompt`, `dismiss`, `correct`, `undo`), `listenSec`, and `error` on failure. In auto-sync `correct` marks a shift the watch sent to the phone as a correction, with its `trackTime`, `chunk` and `watchDelta`, and `undo` the user's Undo. A watch `match` or `nomatch` carries `compute`, the seconds that attempt took (signature and catalog search). A watch `match` also carries `watchDelta`, the shift the watch computed when the match arrived (the phone's `delta` is computed when the line is delivered, which can be minutes later), and `alts`, the other candidates of that match as `[trackTime, chunk]` pairs. In listen all film `prompt` marks the moment a sync suggestion appears on the watch and `dismiss` the user rejecting it, both with the suggestion's `trackTime`, `chunk` and `watchDelta`. A match adds
   `trackTime`, the matched `chunk` start, ShazamKit's `skew` (frequency skew of
   the hall audio against the reference), `delta` against the current position
   and the output `latency`; `apply` adds `elapsed` since the match and the seek
   `target`.
+- `correction` - an auto-sync correction on the phone: `phase` (`start`, `replace` for a new one over a running one, `done`, `cancel` by a pause or a jump, `undo`), `shift` (for `undo` the part taken back, with the sign of the jump), `rate`, `pos` and the `listenID` of the run.
 - `watchSample` - the watch process every 5 s during a watch listen, sent in one
   batch when the listen ends: `listenID`, `listenSec`, address space in use
   `vmMB`, `footprintMB`, `availMB` left before the memory limit, watch app state
@@ -393,8 +363,8 @@ A failed catalog attempt is retried after 5, 15 and 45 s, and again whenever the
   volume. As a consequence of the system locking fill direction to rotation
   direction, turning the Crown **down** raises the volume. Rapid rotation
   coalesces into a single trailing-edge command.
-- **Listen page** (swipe up, only when the session has a fingerprint):
-  `Listen` resyncs from the hall's sound, see
+- **Auto-sync page** (swipe up, only when the session has a fingerprint):
+  keeps the dub in sync from the hall's sound, see
   [Cinema listen](#cinema-listen).
 - **Cue list** (swipe up): scrollable list of all cues with the current line
   highlighted; tap any line to seek the iPhone audio to that timestamp.
@@ -417,9 +387,10 @@ A failed catalog attempt is retried after 5, 15 and 45 s, and again whenever the
 
 The commands round-tripped over WatchConnectivity are: `play`, `pause`,
 `togglePlayPause`, `skip(seconds:)`, `seek(time:)`, `switchTrack(id:)`,
-`setVolume(_:)`, for cinema listen `startListening(listenID:)`,
-`cancelListening(listenID:)`, `listenEvent(_:)` and
-`applySync(sessionID:trackTime:matchDate:source:sha256:)`, for session files
+`setVolume(_:)`, for cinema listen `listenEvent(_:)`,
+`applySync(sessionID:trackTime:matchDate:source:sha256:)`,
+`autoSync(sessionID:trackTime:matchDate:sha256:listenID:)` and
+`undoSync(sessionID:)`, for session files
 `requestFile(kind:sha256:)`, and for diagnostics
 `watchDownload(_:)`, `watchSamples(_:)`, `watchAborted(_:)` and `syncMark(_:)`.
 The diagnostics commands and `listenEvent(_:)` travel over `transferUserInfo`
@@ -452,9 +423,8 @@ the protocol summary.
   only filenames.
 - **Audio**: Single `AVAudioPlayer` per player session, `.playback` category,
   `.spokenAudio` mode. Background audio is permitted via the `audio` entry in
-  `UIBackgroundModes`. While cinema listen runs, the category is temporarily
-  `.playAndRecord` with a separate `AVAudioEngine` input tap, and `.playback` /
-  `.spokenAudio` is restored afterwards (see Cinema listen).
+  `UIBackgroundModes`. Auto-sync changes the player's `rate` (1.2x or 0.8x)
+  for the length of a correction (see Auto-sync).
 - **Now Playing**: Lock-screen and Control Center integration via
   `MPNowPlayingInfoCenter` (metadata + elapsed time) and
   `MPRemoteCommandCenter` (play/pause, ±15s skip, scrub). The card and

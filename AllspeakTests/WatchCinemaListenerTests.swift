@@ -15,18 +15,14 @@ struct WatchCinemaListenerTests {
     private let foreground = FakeForeground()
 
     private func makeListener(
-        continuous: Bool = false,
-        timeout: Duration = .seconds(120),
         permission: Bool = true,
         prompts: Bool = false
     ) -> WatchCinemaListener {
         WatchCinemaListener(
             catalogURL: catalogURL,
-            continuous: continuous,
             audioSession: audioSession,
             capture: capture,
             makeMatcher: matcherHub.make,
-            timeout: timeout,
             requestMicPermission: { permission },
             permissionPrompts: { prompts },
             foreground: foreground.handle,
@@ -58,22 +54,9 @@ struct WatchCinemaListenerTests {
         #expect(matcher.matchCount == 2)
     }
 
-    @Test("a one-shot listen ends on the first match and releases the mic")
-    func oneShotEndsOnMatch() async {
-        let listener = makeListener()
-        await startListening(listener)
-
-        matcherHub.deliver(.found([candidate()], matchDate: matchDate))
-
-        let expected = FingerprintMatch(trackTime: 612.5, matchDate: matchDate, chunkStart: 600)
-        #expect(recorder.phases == [.started, .matched(expected)])
-        #expect(capture.stopCount == 1)
-        #expect(audioSession.calls == [.activateRecording, .deactivate])
-    }
-
     @Test("every valid candidate of a match reaches the client as an alternative")
     func alternativesReachClient() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         matcherHub.deliver(.found([candidate(absStart: 4671, offset: 5), candidate(absStart: 4761, offset: 5)], matchDate: matchDate))
@@ -86,20 +69,9 @@ struct WatchCinemaListenerTests {
         #expect(match.alternatives == [FingerprintMatch.Alternative(trackTime: 4766, chunkStart: 4761)])
     }
 
-    @Test("a one-shot listen stays silent on no match and keeps the mic open")
-    func oneShotIgnoresNoMatch() async {
-        let listener = makeListener()
-        await startListening(listener)
-
-        matcherHub.deliver(.notFound(error: nil))
-
-        #expect(recorder.phases == [.started])
-        #expect(capture.stopCount == 0)
-    }
-
     @Test("listen all film reports every match and every no-match result and keeps recording")
     func continuousReportsEveryResult() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         matcherHub.deliver(.notFound(error: nil))
@@ -120,7 +92,7 @@ struct WatchCinemaListenerTests {
 
     @Test("listen all film events carry the time the matcher spent on the window")
     func continuousEventsCarryCompute() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         matcherHub.deliver(.notFound(error: nil, compute: 0.25))
@@ -129,32 +101,9 @@ struct WatchCinemaListenerTests {
         #expect(recorder.events.map(\.compute) == [nil, 0.25, 0.5])
     }
 
-    @Test("listen all film has no timeout")
-    func continuousHasNoTimeout() async {
-        let listener = makeListener(continuous: true, timeout: .milliseconds(10))
-        await startListening(listener)
-
-        try? await Task.sleep(for: .milliseconds(40))
-
-        #expect(recorder.phases == [.started])
-        #expect(capture.stopCount == 0)
-    }
-
-    @Test("a one-shot listen times out")
-    func oneShotTimesOut() async {
-        let listener = makeListener(timeout: .milliseconds(10))
-        await startListening(listener)
-
-        await eventually { recorder.hasTerminal }
-
-        #expect(recorder.phases == [.started, .timedOut])
-        #expect(capture.stopCount == 1)
-        #expect(audioSession.calls == [.activateRecording, .deactivate])
-    }
-
     @Test("a fatal matcher error ends the listen as failed")
     func fatalMatcherErrorFails() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         matcherHub.deliver(.notFound(error: "ShazamKit error 500"))
@@ -166,7 +115,7 @@ struct WatchCinemaListenerTests {
 
     @Test("an audio interruption ends the listen as interrupted and releases the mic")
     func interruptionStops() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         capture.interrupt()
@@ -178,7 +127,7 @@ struct WatchCinemaListenerTests {
 
     @Test("cancel ends the listen and releases the mic")
     func cancelStops() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         listener.cancel()
@@ -258,7 +207,7 @@ struct WatchCinemaListenerTests {
 
     @Test("listenSeconds counts from the start")
     func listenSecondsFromStart() async {
-        let listener = makeListener(continuous: true)
+        let listener = makeListener()
         await startListening(listener)
 
         clock.advance(by: 42)

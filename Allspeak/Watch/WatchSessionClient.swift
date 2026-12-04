@@ -18,7 +18,6 @@ final class WatchSessionClient: NSObject {
     var isConnected: Bool = false
     var interpolationTick: UInt64 = 0
     var fingerprintURL: URL?
-    var listenPanel = ListenPanelState()
     var autoListen = AutoListenState()
 
     var tracks: [TrackInfo] { metadata?.tracks ?? [] }
@@ -26,9 +25,6 @@ final class WatchSessionClient: NSObject {
     var hasFingerprint: Bool { fingerprintURL != nil }
 
     @ObservationIgnored var onMetadataChange: (@MainActor (SessionMetadata?) -> Void)?
-    @ObservationIgnored var makeListener: (@MainActor (URL) -> any CinemaListening)?
-    @ObservationIgnored var phoneListenTimeout: Duration = ListenEvent.timeout + .seconds(15)
-    @ObservationIgnored private var watchListener: (any CinemaListening)?
     @ObservationIgnored var makeListenID: () -> UUID = UUID.init
     @ObservationIgnored var now: () -> Date = Date.init
     @ObservationIgnored var telemetry: ListenTelemetry? {
@@ -43,11 +39,8 @@ final class WatchSessionClient: NSObject {
     @ObservationIgnored private var autoListenID: UUID?
     @ObservationIgnored private var awaitsApplyAnswer = false
     @ObservationIgnored private var abortedListen: WatchListenTelemetry?
-    @ObservationIgnored private var listenID: UUID?
-    @ObservationIgnored private var unconfirmedPhoneCancels: Set<UUID> = []
     @ObservationIgnored private var sessionRequestPending = false
     @ObservationIgnored private var lastSessionProbe: Date?
-    @ObservationIgnored private var phoneTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private let sender: WatchMessageSender
     @ObservationIgnored private var session: WCSession?
     @ObservationIgnored private var interpolationTimer: Timer?
@@ -99,14 +92,12 @@ final class WatchSessionClient: NSObject {
         requestSessionIfPending()
         guard reachable else { return }
         retryDownloads()
-        retryPhoneCancelIfNeeded()
     }
 
     func reachabilityChanged(_ reachable: Bool) {
         isConnected = reachable
         guard reachable else { return }
         retryDownloads()
-        retryPhoneCancelIfNeeded()
         requestSessionIfPending()
     }
 
@@ -141,7 +132,7 @@ final class WatchSessionClient: NSObject {
     var interpolatedTime: TimeInterval {
         _ = interpolationTick
         if let anchor = Self.progressAnchor(snapshot: lastSnapshot, metadata: metadata) {
-            return Self.interpolatedTime(anchor: anchor, now: Date())
+            return Self.interpolatedTime(anchor: anchor, now: Date(), correction: runningCorrection)
         }
         guard let metadata else { return 0 }
         let upper = metadata.duration > 0 ? metadata.duration : metadata.currentTime
@@ -179,9 +170,12 @@ final class WatchSessionClient: NSObject {
         }
     }
 
-    static func interpolatedTime(anchor: ProgressAnchor, now: Date) -> TimeInterval {
+    // A running correction plays the dub faster or slower than the clock, so the
+    // position also gains what the correction applied since the anchor.
+    static func interpolatedTime(anchor: ProgressAnchor, now: Date, correction: PlaybackSnapshot.Correction? = nil) -> TimeInterval {
+        let gained = correction.map { $0.applied(at: now) - $0.applied(at: anchor.serverDate) } ?? 0
         let raw: TimeInterval = anchor.isPlaying
-            ? anchor.currentTime + now.timeIntervalSince(anchor.serverDate)
+            ? anchor.currentTime + now.timeIntervalSince(anchor.serverDate) + gained
             : anchor.currentTime
         let upper = anchor.duration > 0 ? anchor.duration : raw
         return min(max(raw, 0), upper)
@@ -290,7 +284,6 @@ final class WatchSessionClient: NSObject {
         let revisionChanged = previous?.sessionID == meta.sessionID && previous?.revision != meta.revision
         let fingerprintChanged = previous?.fingerprintSHA != meta.fingerprintSHA
         if previous != nil, sessionChanged || fingerprintChanged {
-            cancelListening()
             stopAutoListen()
         }
         if sessionChanged || revisionChanged {
@@ -300,7 +293,6 @@ final class WatchSessionClient: NSObject {
     }
 
     private func sessionEnded() {
-        cancelListening()
         stopAutoListen()
         self.metadata = nil
         self.lastSnapshot = nil
@@ -363,167 +355,31 @@ final class WatchSessionClient: NSObject {
         }
     }
 
-    // MARK: - Cinema listen
-
-    func startListening() {
-        guard !listenPanel.isListening else { return }
-        let listenID = makeListenID()
-        self.listenID = listenID
-        let supersededCancels = unconfirmedPhoneCancels
-        listenPanel.start(now: Date())
-        sendCommand(.startListening(listenID: listenID), snapshotReplyHandler: { [weak self] _ in
-            self?.unconfirmedPhoneCancels.subtract(supersededCancels)
-        }, errorHandler: { [weak self] error in
-            let message = error.localizedDescription
-            Task { @MainActor in
-                guard let self else { return }
-                self.sendPhoneCancel(listenID: listenID)
-                guard self.listenID == listenID else { return }
-                self.receiveListenEvent(source: .phone, event: ListenEvent(phase: .failed(message), listenSeconds: 0))
-            }
-        })
-        startPhoneTimeout()
-        startWatchListener(listenID: listenID)
-    }
-
     func performListenAction() {
         if autoListen.isOn {
             applyAutoSuggestion()
-            return
+        } else {
+            startAutoListen()
         }
-        switch listenPanel.phase {
-        case .match:
-            applyShownMatch()
-        case .idle:
-            startListening()
-        case .listening, .applied:
-            break
-        }
-    }
-
-    func cancelListening() {
-        if listenPanel.phone.isListening, let listenID {
-            unconfirmedPhoneCancels.insert(listenID)
-        }
-        retryPhoneCancelIfNeeded()
-        phoneTimeoutTask?.cancel()
-        phoneTimeoutTask = nil
-        watchListener?.cancel()
-        watchListener = nil
-        listenID = nil
-        listenPanel.dismiss()
-    }
-
-    func applyShownMatch() {
-        guard let shown = listenPanel.shownMatch,
-              let sessionID = metadata?.sessionID,
-              let sha256 = metadata?.fingerprintSHA,
-              !listenPanel.applying,
-              !listenPanel.applied else { return }
-        if listenPanel.phone.isListening, let listenID {
-            sendPhoneCancel(listenID: listenID)
-            receiveListenEvent(source: .phone, event: ListenEvent(phase: .cancelled, listenSeconds: 0))
-        }
-        phoneTimeoutTask?.cancel()
-        phoneTimeoutTask = nil
-        let command = WatchCommand.applySync(
-            sessionID: sessionID,
-            trackTime: shown.match.trackTime,
-            matchDate: shown.match.matchDate,
-            source: shown.source,
-            sha256: sha256,
-            listenID: listenID
-        )
-        listenPanel.beginApply()
-        let supersededCancels = unconfirmedPhoneCancels
-        sendCommand(command, snapshotReplyHandler: { [weak self] snapshot in
-            guard snapshot?.sessionID == sessionID else {
-                self?.listenPanel.applyFailed(shown)
-                return
-            }
-            self?.unconfirmedPhoneCancels.subtract(supersededCancels)
-            self?.listenPanel.applySucceeded(shown)
-        }, errorHandler: { [weak self] _ in
-            Task { @MainActor in
-                self?.listenPanel.applyFailed(shown)
-            }
-        })
-        watchListener?.cancel()
-        watchListener = nil
     }
 
     func handleReceivedMessage(_ payload: [String: Any]) {
-        guard (payload[WirePayloadKey.kind] as? String) == WirePayloadKind.listenUpdate.rawValue else {
-            handleReceivedSnapshot(payload)
-            return
-        }
-        guard let update = try? ListenUpdate(propertyList: payload),
-              update.source == .phone,
-              update.listenID == listenID,
-              let event = update.event,
-              event.phase != .cancelled else { return }
-        receiveListenEvent(source: .phone, event: event)
-    }
-
-    func retryPhoneCancelIfNeeded() {
-        for listenID in unconfirmedPhoneCancels {
-            sendPhoneCancel(listenID: listenID)
-        }
-    }
-
-    private func sendPhoneCancel(listenID: UUID) {
-        unconfirmedPhoneCancels.insert(listenID)
-        sendCommand(.cancelListening(listenID: listenID), snapshotReplyHandler: { [weak self] _ in
-            self?.unconfirmedPhoneCancels.remove(listenID)
-        }, errorHandler: { _ in })
-    }
-
-    private func startPhoneTimeout() {
-        phoneTimeoutTask?.cancel()
-        let timeout = phoneListenTimeout
-        phoneTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: timeout)
-            guard !Task.isCancelled else { return }
-            self?.receiveListenEvent(source: .phone, event: ListenEvent(phase: .timedOut, listenSeconds: 0))
-        }
-    }
-
-    private func startWatchListener(listenID: UUID) {
-        guard let url = fingerprintURL, let makeListener else {
-            handleWatchListenEvent(ListenEvent(phase: .failed("no fingerprint"), listenSeconds: 0), listenID: listenID)
-            return
-        }
-        let listener = makeListener(url)
-        watchListener = listener
-        telemetry?.begin(listenID: listenID)
-        listener.start { [weak self] event in
-            self?.handleWatchListenEvent(event, listenID: listenID)
-        }
-    }
-
-    private func handleWatchListenEvent(_ event: ListenEvent, listenID: UUID) {
-        receiveListenEvent(source: .watch, event: event)
-        var update = ListenUpdate(listenID: listenID, source: .watch, event: event)
-        update.eventDate = now()
-        report(.listenEvent(update))
-        guard event.phase != .started else { return }
-        watchListener = nil
-        guard let samples = telemetry?.end() else { return }
-        report(.watchSamples(samples))
-    }
-
-    private func receiveListenEvent(source: ListenSource, event: ListenEvent) {
-        listenPanel.receive(source: source, event: event, now: Date())
+        handleReceivedSnapshot(payload)
     }
 
     // MARK: - Listen all film
 
     func startAutoListen() {
-        guard !autoListen.isOn, !listenPanel.isListening,
+        guard !autoListen.isOn,
               let url = fingerprintURL, let makeContinuousListener else { return }
         let listenID = makeListenID()
         autoListenID = listenID
-        autoListen = AutoListenState(isOn: true, startedAt: now())
+        autoListen = AutoListenState(
+            isOn: true,
+            startedAt: now(),
+            correctionsPausedUntil: autoListen.correctionsPausedUntil,
+            lastFix: autoListen.lastFix
+        )
         lastSessionProbe = now()
         let listener = makeContinuousListener(url)
         autoListener = listener
@@ -571,6 +427,64 @@ final class WatchSessionClient: NSObject {
         })
     }
 
+    // Where the dub will be once a running correction has made up its shift: a
+    // match is compared with that, so it does not ask again for the rest of the
+    // shift the phone is already correcting.
+    var settledTime: TimeInterval {
+        interpolatedTime + (runningCorrection?.remaining(at: now()) ?? 0)
+    }
+
+    // The correction comes with the position anchor it belongs to, the same
+    // newer-wins choice as progressAnchor.
+    var runningCorrection: PlaybackSnapshot.Correction? {
+        if let metadataDate = metadata?.serverDate, lastSnapshot.map({ metadataDate > $0.serverDate }) ?? true {
+            return metadata?.correction
+        }
+        return lastSnapshot?.correction
+    }
+
+    private func correct(_ match: FingerprintMatch, delta: Double) {
+        guard let sessionID = metadata?.sessionID, let sha256 = metadata?.fingerprintSHA else { return }
+        reportSuggestion(.correct, match)
+        let position = settledTime
+        awaitsApplyAnswer = true
+        sendCommand(.autoSync(
+            sessionID: sessionID,
+            trackTime: match.trackTime,
+            matchDate: match.matchDate,
+            sha256: sha256,
+            listenID: autoListenID
+        ), snapshotReplyHandler: { [weak self] snapshot in
+            guard let self else { return }
+            self.awaitsApplyAnswer = false
+            guard snapshot?.correction != nil else { return }
+            self.autoListen.lastFix = AutoListenState.Fix(shift: delta, position: position)
+        }, errorHandler: { [weak self] _ in
+            Task { @MainActor in
+                self?.awaitsApplyAnswer = false
+            }
+        })
+    }
+
+    func undoAutoSync() {
+        guard let sessionID = metadata?.sessionID else { return }
+        if let listenID = autoListenID {
+            let date = now()
+            let listenSeconds = autoListen.startedAt.map { date.timeIntervalSince($0) } ?? 0
+            report(.listenEvent(ListenUpdate(listenID: listenID, source: .watch, phase: .undo, listenSeconds: listenSeconds, eventDate: date)))
+        }
+        autoListen.correctionsPausedUntil = now().addingTimeInterval(AutoListenState.undoPause)
+        awaitsApplyAnswer = true
+        sendCommand(.undoSync(sessionID: sessionID), snapshotReplyHandler: { [weak self] _ in
+            self?.awaitsApplyAnswer = false
+            self?.autoListen.lastFix = nil
+        }, errorHandler: { [weak self] _ in
+            Task { @MainActor in
+                self?.awaitsApplyAnswer = false
+            }
+        })
+    }
+
     func dismissAutoSuggestion() {
         if let match = autoListen.suggestion {
             reportSuggestion(.dismiss, match)
@@ -589,7 +503,7 @@ final class WatchSessionClient: NSObject {
             matchDate: match.matchDate,
             chunkStart: match.chunkStart,
             listenSeconds: autoListen.startedAt.map { date.timeIntervalSince($0) } ?? 0,
-            watchDelta: ListenPanelState.delta(match: match, interpolatedPosition: interpolatedTime, now: date),
+            watchDelta: AutoListenState.delta(match: match, interpolatedPosition: settledTime, now: date),
             eventDate: date
         )))
     }
@@ -599,12 +513,12 @@ final class WatchSessionClient: NSObject {
         probeSessionIfDue()
         var event = event
         if case .matched(let match) = event.phase {
-            event = ListenEvent(phase: .matched(match.nearest(to: interpolatedTime, now: now())), listenSeconds: event.listenSeconds, compute: event.compute)
+            event = ListenEvent(phase: .matched(match.nearest(to: settledTime, now: now())), listenSeconds: event.listenSeconds, compute: event.compute)
         }
         var update = ListenUpdate(listenID: listenID, source: .watch, event: event)
         update.eventDate = now()
         if case .matched(let match) = event.phase {
-            let delta = ListenPanelState.delta(match: match, interpolatedPosition: interpolatedTime, now: now())
+            let delta = AutoListenState.delta(match: match, interpolatedPosition: settledTime, now: now())
             update.watchDelta = delta
             report(.listenEvent(update))
             // Until the phone answers an apply the watch still has the old position,
@@ -612,7 +526,10 @@ final class WatchSessionClient: NSObject {
             guard !awaitsApplyAnswer else { return }
             let hadSuggestion = autoListen.suggestion != nil
             autoListen.receive(match, delta: delta)
-            if !hadSuggestion, let suggestion = autoListen.suggestion {
+            if let suggestion = autoListen.suggestion, autoListen.correctsOnItsOwn(delta: delta, now: now()) {
+                autoListen.suggestion = nil
+                correct(suggestion, delta: delta)
+            } else if !hadSuggestion, let suggestion = autoListen.suggestion {
                 reportSuggestion(.prompt, suggestion)
             }
             return
@@ -624,9 +541,12 @@ final class WatchSessionClient: NSObject {
         case .timedOut, .cancelled, .interrupted, .failed:
             autoListener = nil
             autoListenID = nil
+            let resumes = event.phase != .cancelled
             autoListen = AutoListenState(
                 error: AutoListenState.errorText(event.phase),
-                resumesOnActivation: event.phase != .cancelled
+                resumesOnActivation: resumes,
+                correctionsPausedUntil: resumes ? autoListen.correctionsPausedUntil : nil,
+                lastFix: resumes ? autoListen.lastFix : nil
             )
             guard let samples = telemetry?.end() else { return }
             report(.watchSamples(samples))
@@ -679,7 +599,8 @@ final class WatchSessionClient: NSObject {
             serverDate: snapshot.serverDate,
             fingerprintSHA: current.fingerprintSHA,
             catalogID: current.catalogID,
-            subtitleSHA: current.subtitleSHA
+            subtitleSHA: current.subtitleSHA,
+            correction: snapshot.correction
         )
     }
 }

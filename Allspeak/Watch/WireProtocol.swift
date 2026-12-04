@@ -20,13 +20,6 @@ import Foundation
 //   .setVolume(Float)                 watch Digital Crown -> AVAudioPlayer
 //                                     volume (0...1, clamped); throttled
 //                                     trailing-edge on the watch side
-//   .startListening(listenID:)        start the phone listener for the active
-//                                     session's fingerprint; the phone then
-//                                     pushes ListenUpdates (see below) tagged
-//                                     with this attempt's listenID
-//   .cancelListening(listenID:)       stop the phone listener when it still
-//                                     runs this attempt; a late retry for an
-//                                     older attempt leaves a newer one alone
 //   .requestSession                   sent by the watch when its session
 //                                     activates (a relaunch after a crash
 //                                     included): the phone re-sends the active
@@ -42,6 +35,11 @@ import Foundation
 //                                     active session and sha256 its fingerprint;
 //                                     listenID (optional) names the watch listen
 //                                     whose match is applied, for the log
+//   .autoSync(sessionID:, trackTime:,  the same target, reached by playing the
+//             matchDate:, sha256:,     dub at 1.2x or 0.8x until the shift is
+//             listenID:)               made up; replaces a running correction
+//   .undoSync(sessionID:)              jump back by what the last correction
+//                                     applied
 //   .watchDownload(WatchDownloadEvent) a step of getting the subtitle or the
 //                                     fingerprint on the watch; the phone logs
 //                                     it and drops its transfer of a file the
@@ -76,6 +74,8 @@ import Foundation
 //                                             gets the subtitle and the
 //                                             fingerprint by these, see
 //                                             WatchCatalogDownloader)
+//   SessionMetadata.correction: Correction?  (the running auto-sync correction,
+//                                             as in PlaybackSnapshot; nil when none)
 //
 // Transports (one-way arrows reflect actual reachability semantics):
 //
@@ -90,14 +90,6 @@ import Foundation
 //       fire-and-forget, 1Hz while reachable + playing; dropped silently
 //       when watch is asleep or out of range
 //
-//   iPhone --sendMessage (no reply)-----> Watch   ListenUpdate
-//       every phase of the phone listener (source phone) after a
-//       startListening, tagged with its listenID; the watch drops updates
-//       of any other attempt. While the watch is not reachable the latest one is
-//       held and re-sent when it becomes reachable; session end drops it.
-//       Optional fields (trackTime, matchDate, chunkStart, error) are omitted
-//       when nil, so older and newer builds decode each other.
-//
 //   Watch  --transferUserInfo-----------> iPhone  WatchCommand (log only)
 //       .listenEvent, .watchDownload, .watchSamples, .watchAborted, .syncMark,
 //       .watchState; queued
@@ -107,12 +99,13 @@ import Foundation
 //   Watch  --sendMessage (with reply)---> iPhone  WatchCommand
 //       reply payload is a PlaybackSnapshot so the watch stays fresh after
 //       every user action;
-//       applySync replies with PlaybackSnapshot.empty when it did not seek
+//       applySync, autoSync and undoSync reply with PlaybackSnapshot.empty
+//       when they did nothing
 //       this is the only path that wakes the iOS app from background
 //
 // Wrapper dictionary shape (see WirePayloadKey / WirePayloadKind):
 //
-//   ["kind": "<command|snapshot|metadata|listenUpdate>", "payload": <Data: JSON>]
+//   ["kind": "<command|snapshot|metadata>", "payload": <Data: JSON>]
 //
 // The JSON-inside-Data wrapper exists because WCSession dictionaries are
 // property-list-only (no nested Codable), and a single discriminator key
@@ -140,11 +133,11 @@ enum WatchCommand: Codable, Equatable, Sendable {
     case seek(time: Double)
     case switchTrack(id: UUID)
     case setVolume(Float)
-    case startListening(listenID: UUID)
-    case cancelListening(listenID: UUID)
     case requestSession
     case listenEvent(ListenUpdate)
     case applySync(sessionID: UUID, trackTime: Double, matchDate: Date, source: ListenSource, sha256: String, listenID: UUID? = nil)
+    case autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?)
+    case undoSync(sessionID: UUID)
     case watchDownload(WatchDownloadEvent)
     case requestFile(kind: WatchDownloadEvent.Kind, sha256: String)
     case watchSamples(WatchListenTelemetry)
@@ -180,11 +173,11 @@ enum WatchCommand: Codable, Equatable, Sendable {
         case seek
         case switchTrack
         case setVolume
-        case startListening
-        case cancelListening
         case requestSession
         case listenEvent
         case applySync
+        case autoSync
+        case undoSync
         case watchDownload
         case requestFile
         case watchSamples
@@ -214,12 +207,6 @@ enum WatchCommand: Codable, Equatable, Sendable {
         case .setVolume(let volume):
             try container.encode(Kind.setVolume, forKey: .kind)
             try container.encode(volume, forKey: .volume)
-        case .startListening(let listenID):
-            try container.encode(Kind.startListening, forKey: .kind)
-            try container.encode(listenID, forKey: .listenID)
-        case .cancelListening(let listenID):
-            try container.encode(Kind.cancelListening, forKey: .kind)
-            try container.encode(listenID, forKey: .listenID)
         case .requestSession:
             try container.encode(Kind.requestSession, forKey: .kind)
         case .listenEvent(let update):
@@ -233,6 +220,16 @@ enum WatchCommand: Codable, Equatable, Sendable {
             try container.encode(source, forKey: .source)
             try container.encode(sha256, forKey: .sha256)
             try container.encodeIfPresent(listenID, forKey: .listenID)
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
+            try container.encode(Kind.autoSync, forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+            try container.encode(trackTime, forKey: .trackTime)
+            try container.encode(matchDate, forKey: .matchDate)
+            try container.encode(sha256, forKey: .sha256)
+            try container.encodeIfPresent(listenID, forKey: .listenID)
+        case .undoSync(let sessionID):
+            try container.encode(Kind.undoSync, forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
         case .watchDownload(let event):
             try container.encode(Kind.watchDownload, forKey: .kind)
             try container.encode(event, forKey: .download)
@@ -273,10 +270,6 @@ enum WatchCommand: Codable, Equatable, Sendable {
             self = .switchTrack(id: try container.decode(UUID.self, forKey: .trackID))
         case .setVolume:
             self = .setVolume(try container.decode(Float.self, forKey: .volume))
-        case .startListening:
-            self = .startListening(listenID: try container.decode(UUID.self, forKey: .listenID))
-        case .cancelListening:
-            self = .cancelListening(listenID: try container.decode(UUID.self, forKey: .listenID))
         case .requestSession:
             self = .requestSession
         case .listenEvent:
@@ -290,6 +283,16 @@ enum WatchCommand: Codable, Equatable, Sendable {
                 sha256: try container.decode(String.self, forKey: .sha256),
                 listenID: try container.decodeIfPresent(UUID.self, forKey: .listenID)
             )
+        case .autoSync:
+            self = .autoSync(
+                sessionID: try container.decode(UUID.self, forKey: .sessionID),
+                trackTime: try container.decode(Double.self, forKey: .trackTime),
+                matchDate: try container.decode(Date.self, forKey: .matchDate),
+                sha256: try container.decode(String.self, forKey: .sha256),
+                listenID: try container.decodeIfPresent(UUID.self, forKey: .listenID)
+            )
+        case .undoSync:
+            self = .undoSync(sessionID: try container.decode(UUID.self, forKey: .sessionID))
         case .watchDownload:
             self = .watchDownload(try container.decode(WatchDownloadEvent.self, forKey: .download))
         case .requestFile:
@@ -328,6 +331,7 @@ struct SessionMetadata: Codable, Equatable, Sendable {
     let fingerprintSHA: String?
     let catalogID: UUID?
     let subtitleSHA: String?
+    let correction: PlaybackSnapshot.Correction?
 
     init(
         sessionID: UUID,
@@ -342,7 +346,8 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         serverDate: Date? = nil,
         fingerprintSHA: String? = nil,
         catalogID: UUID? = nil,
-        subtitleSHA: String? = nil
+        subtitleSHA: String? = nil,
+        correction: PlaybackSnapshot.Correction? = nil
     ) {
         self.sessionID = sessionID
         self.revision = revision
@@ -357,11 +362,12 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         self.fingerprintSHA = fingerprintSHA
         self.catalogID = catalogID
         self.subtitleSHA = subtitleSHA
+        self.correction = correction
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, revision, title, duration, cueCount, isPlaying, currentTime, tracks, activeTrackID, serverDate
-        case fingerprintSHA, catalogID, subtitleSHA
+        case fingerprintSHA, catalogID, subtitleSHA, correction
     }
 
     init(from decoder: any Decoder) throws {
@@ -379,6 +385,7 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         self.fingerprintSHA = try container.decodeIfPresent(String.self, forKey: .fingerprintSHA)
         self.catalogID = try container.decodeIfPresent(UUID.self, forKey: .catalogID)
         self.subtitleSHA = try container.decodeIfPresent(String.self, forKey: .subtitleSHA)
+        self.correction = try container.decodeIfPresent(PlaybackSnapshot.Correction.self, forKey: .correction)
     }
 }
 
@@ -501,6 +508,8 @@ struct ListenUpdate: Codable, Equatable, Sendable {
         case failed
         case prompt
         case dismiss
+        case correct
+        case undo
     }
 
     let listenID: UUID
@@ -580,30 +589,6 @@ struct ListenUpdate: Codable, Equatable, Sendable {
         }
         compute = event.compute
     }
-
-    var event: ListenEvent? {
-        let phase: ListenEvent.Phase
-        switch self.phase {
-        case .start:
-            phase = .started
-        case .match:
-            guard let trackTime, let matchDate else { return nil }
-            phase = .matched(FingerprintMatch(trackTime: trackTime, matchDate: matchDate, chunkStart: chunkStart ?? 0, frequencySkew: frequencySkew))
-        case .nomatch:
-            phase = .noMatch
-        case .timeout:
-            phase = .timedOut
-        case .cancel:
-            phase = .cancelled
-        case .interrupted:
-            phase = .interrupted
-        case .failed:
-            phase = .failed(error ?? "")
-        case .prompt, .dismiss:
-            return nil
-        }
-        return ListenEvent(phase: phase, listenSeconds: listenSeconds)
-    }
 }
 
 enum WirePayloadKey {
@@ -616,7 +601,6 @@ enum WirePayloadKind: String {
     case snapshot
     case metadata
     case sessionEnded
-    case listenUpdate
 }
 
 enum SessionEndedSignal {
@@ -726,23 +710,4 @@ extension SessionMetadata {
     }
 }
 
-extension ListenUpdate {
-    func toPropertyList() throws -> [String: Any] {
-        let data = try wireJSONEncoder.encode(self)
-        return [
-            WirePayloadKey.kind: WirePayloadKind.listenUpdate.rawValue,
-            WirePayloadKey.payload: data,
-        ]
-    }
-
-    init(propertyList: [String: Any]) throws {
-        guard (propertyList[WirePayloadKey.kind] as? String) == WirePayloadKind.listenUpdate.rawValue else {
-            throw WireCodingError.kindMismatch
-        }
-        guard let data = propertyList[WirePayloadKey.payload] as? Data else {
-            throw WireCodingError.missingPayload
-        }
-        self = try wireJSONDecoder.decode(ListenUpdate.self, from: data)
-    }
-}
 

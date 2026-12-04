@@ -367,4 +367,13 @@ struct DiagnosticsEventTests {
                 == #"{"ts":"2026-06-12T19:43:02.000Z","event":"seek","time":604.2,"source":"sync","from":600}"#
         )
     }
+
+    @Test("a correction writes its phase, shift, rate, position and listen id")
+    func correctionLine() {
+        let listenID = UUID(uuidString: "5E5E5E5E-0000-4000-8000-000000000001")!
+        #expect(
+            DiagnosticsEvent.correction(phase: .start, shift: -1.8004, rate: 0.8, pos: 600.25, listenID: listenID).jsonLine(timestamp: ts)
+                == #"{"ts":"2026-06-12T19:43:02.000Z","event":"correction","phase":"start","shift":-1.8,"rate":0.8,"pos":600.25,"listenID":"5E5E5E5E-0000-4000-8000-000000000001"}"#
+        )
+    }
 }

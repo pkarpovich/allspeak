@@ -21,8 +21,7 @@ struct AllspeakWatchApp: App {
         #endif
         let shared = WatchSessionClient.shared
         shared.onMetadataChange = ComplicationPublisher.publish
-        shared.makeListener = { WatchCinemaListener(catalogURL: $0) }
-        shared.makeContinuousListener = { WatchCinemaListener(catalogURL: $0, continuous: true) }
+        shared.makeContinuousListener = { WatchCinemaListener(catalogURL: $0) }
         shared.telemetry = ListenTelemetry(markerURL: WatchSample.markerURL(), sample: WatchSample.current)
         ListenRuntimeSession.shared.onEvent = { state in
             shared.report(.watchState(WatchStateEvent(kind: .runtime, state: state, eventDate: Date())))

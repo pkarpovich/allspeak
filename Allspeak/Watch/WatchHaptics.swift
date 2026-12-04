@@ -10,7 +10,6 @@ import WatchKit
 enum WatchSyncHaptic: Equatable {
     case click
     case success
-    case failure
 }
 
 protocol WatchSyncHapticsPlaying {
@@ -25,8 +24,6 @@ struct WatchDeviceHaptics: WatchSyncHapticsPlaying {
             WKInterfaceDevice.current().play(.click)
         case .success:
             WKInterfaceDevice.current().play(.success)
-        case .failure:
-            WKInterfaceDevice.current().play(.failure)
         }
     }
 }
