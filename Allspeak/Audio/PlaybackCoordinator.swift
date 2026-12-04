@@ -930,7 +930,7 @@ final class PlaybackCoordinator {
         let now = self.now()
         let age = now.timeIntervalSince(sentAt)
         if let lastAck, sentAt <= lastAck.sentAt {
-            diagnostics.log(.syncDrop(reason: .repeated, age: age, shift: nil, pos: controller?.livePosition, listenID: listenID))
+            diagnostics.logOrHold(.syncDrop(reason: .repeated, age: age, shift: nil, pos: controller?.livePosition, listenID: listenID))
             return false
         }
         let applied = correct(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID, now: now, age: age)
@@ -940,19 +940,21 @@ final class PlaybackCoordinator {
 
     private func correct(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?, now: Date, age: Double) -> Bool {
         guard let controller, controller.isPlaying, sessionUUID == sessionID, fingerprint?.sha256 == sha256 else {
-            diagnostics.log(.syncDrop(reason: .inactive, age: age, shift: nil, pos: controller?.livePosition, listenID: listenID))
+            diagnostics.logOrHold(.syncDrop(reason: .inactive, age: age, shift: nil, pos: controller?.livePosition, listenID: listenID))
             return false
         }
         let pos = controller.livePosition
         guard age <= Self.autoSyncMaxAge else {
-            diagnostics.log(.syncDrop(reason: .stale, age: age, shift: nil, pos: pos, listenID: listenID))
+            diagnostics.logOrHold(.syncDrop(reason: .stale, age: age, shift: nil, pos: pos, listenID: listenID))
             return false
         }
-        let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: routeReader().latency)
-        let left = target - pos - (correction?.remaining(at: now) ?? 0)
+        let latency = routeReader().latency
+        let target = FingerprintMatch.target(trackTime: trackTime, matchDate: matchDate, now: now, outputLatency: latency)
+        // The watch's delta has no output latency; judging target - pos would drop a drift the watch sent near either limit.
+        let left = target - latency - pos - (correction?.remaining(at: now) ?? 0)
         guard abs(left) > AutoListenState.suggestionThreshold, abs(left) <= AutoListenState.autoSyncLimit else {
             let reason: DiagnosticsEvent.SyncDropReason = abs(left) > AutoListenState.autoSyncLimit ? .large : .small
-            diagnostics.log(.syncDrop(reason: reason, age: age, shift: left, pos: pos, listenID: listenID))
+            diagnostics.logOrHold(.syncDrop(reason: reason, age: age, shift: left, pos: pos, listenID: listenID))
             return false
         }
         let next = PlaybackSnapshot.Correction(shift: target - pos, startedAt: now)

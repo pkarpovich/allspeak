@@ -1934,9 +1934,21 @@ struct PlaybackCoordinatorTests {
 
         let drops = try Self.syncDropLines(fixture.log)
         #expect(drops.map { $0["reason"] as? String } == ["small", "large"])
-        #expect(abs((drops.first?["shift"] as? Double ?? 9)) < 0.05)
-        #expect(abs((drops.last?["shift"] as? Double ?? 0) - 11) < 0.05)
+        #expect(abs((drops.first?["shift"] as? Double ?? 9) + Self.listenLatency) < 0.05)
+        #expect(abs((drops.last?["shift"] as? Double ?? 0) - (11 - Self.listenLatency)) < 0.05)
         #expect(try Self.correctionLines(fixture.log).map { $0["phase"] as? String } == ["start", "replace"])
+    }
+
+    @Test("autoSync judges the watch's delta without the output latency, so a 9.9 s drift the watch sends is applied, not dropped as over 10 s")
+    func autoSyncJudgesWithoutLatency() async throws {
+        let fixture = try await Self.makeListenFixture(withFingerprint: true)
+        defer { Self.tearDown(fixture) }
+        fixture.coordinator.play()
+        let sessionID = try #require(fixture.coordinator.sessionUUID)
+
+        #expect(fixture.coordinator.autoSync(sessionID: sessionID, trackTime: 9.9, matchDate: Self.listenNow, sha256: "abc123", listenID: testListenID, sentAt: Self.listenNow))
+        #expect(abs((fixture.coordinator.correction?.shift ?? 0) - (9.9 + Self.listenLatency)) < 0.05)
+        #expect(try Self.syncDropLines(fixture.log).isEmpty)
     }
 
     @Test("autoSync on a paused player and Undo with nothing to undo are refused")
@@ -2045,6 +2057,7 @@ struct PlaybackCoordinatorTests {
         coordinator.apply(.watchDownload(WatchDownloadEvent(kind: .fingerprint, phase: .done, sha256: "fp-sha", attempt: 0, bytes: 2048, seconds: 30, source: .phone)))
         coordinator.apply(.listenEvent(ListenUpdate(listenID: testListenID, source: .watch, phase: .nomatch, listenSeconds: 600)))
         coordinator.noteFileTransfer(.init(kind: .fingerprint, phase: .queued, sha256: "fp-sha", bytes: 2048))
+        #expect(!coordinator.autoSync(sessionID: UUID(), trackTime: 3, matchDate: Date(), sha256: "fp-sha", listenID: testListenID, sentAt: Date()))
         #expect(log.currentFileURL == nil)
 
         try await coordinator.startSession(
@@ -2055,7 +2068,8 @@ struct PlaybackCoordinatorTests {
         )
 
         let lines = try Self.readJSONLines(try #require(log.currentFileURL))
-        #expect(lines.prefix(4).map { $0["event"] as? String } == ["session", "download", "listen", "transfer"])
+        #expect(lines.prefix(5).map { $0["event"] as? String } == ["session", "download", "listen", "transfer", "syncDrop"])
+        #expect(lines[4]["reason"] as? String == "inactive")
         #expect(lines[1]["source"] as? String == "phone")
         #expect(lines[1]["pos"] == nil)
         #expect(lines[2]["phase"] as? String == "nomatch")
