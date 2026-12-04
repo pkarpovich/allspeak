@@ -124,11 +124,11 @@ Only the watch listens: the phone's listener, its microphone permission and the 
 
 The waveform circle between the ±3 s buttons on the watch transport screen
 (gold while on, tap again to stop) keeps the watch listener recording until
-`Stop`, a ShazamKit error, an audio interruption or the session ending. It also stops on its own once the position has passed the end of the last subtitle line: the film is over, and a session left open after a screening kept the watch recording all night (You Can See Everything, 2026-12-01). While it runs the watch sends `requestSession` every 5 minutes, so a listen left on after the phone app died stops within 5 minutes: `sendMessage` starts the phone app, and it answers that it has no session. A paused session does not stop the listen. A listen that ended on its own
+`Stop`, a ShazamKit error, an audio interruption or the session ending. It also stops on its own once the position has passed the end of the last subtitle line: the film is over, and a session left open after a screening kept the watch recording all night (You Can See Everything, 2026-12-01). While it runs the watch sends `requestSession` every 5 minutes, so a listen left on after the phone app died stops within 5 minutes: `sendMessage` starts the phone app, and it answers that it has no session. `sendMessage` needs the watch app on screen, so with the wrist down this probe does not reach the phone (one request in the whole of Violent Night 2). A paused session does not stop the listen. A listen that ended on its own
 (interruption, error) starts again the next time the app becomes active; only
 `Stop` and a session change end it for good. Every match is reported as a watch `listen` event of one
 `listenID`, and every attempt without a match (one per 3 s of audio) as a `nomatch` event, so the
-log shows whether the matcher kept running with the wrist down. A match whose offset is over 1 s is a shift; what happens to it is in "Auto-sync" below. After `Apply` or a correction, matches are ignored until the phone answers: until then the watch still has the old position and would ask for the same shift again.
+log shows whether the matcher kept running with the wrist down. A match whose offset is over 1 s is a shift; what happens to it is in "Auto-sync" below. After `Apply` or a correction, matches are ignored until the phone answers, for a correction at most 5 s: until then the watch still has the old position and would ask for the same shift again.
 When one match names several places of the film (overlapping chunks, or
 repeated music inside a scene), the watch takes the one nearest to the playing
 position and the `listen` line logs the `spread` between them.
@@ -141,7 +141,7 @@ end.
 
 #### Auto-sync
 
-Listen all film corrects the dub on its own. A shift from 1 to 10 s goes to the phone as `autoSync(sessionID:trackTime:matchDate:sha256:listenID:)`, with no prompt and no haptic. The phone does not jump: it plays the dub at 1.2x (dub behind the film) or 0.8x (dub ahead) until the shift is made up, 1 s of shift per 5 s, then goes back to 1x. So no speech is skipped or repeated. Pavel heard no difference at 0.8x-1.2x on a dialogue stretch, through `AVAudioPlayer`, which plays the dub. A new correction replaces the rest of a running one. A pause, seek, skip, apply or track switch stops it. The snapshot carries the running correction (`shift`, `rate`, `endsAt`), so the watch counts the faster or slower playback into its position, and compares a new match with the position where the running correction will end.
+Listen all film corrects the dub on its own. A shift from 1 to 10 s goes to the phone as `autoSync(sessionID:trackTime:matchDate:sha256:listenID:sentAt:)`, with no prompt and no haptic. It goes by `transferUserInfo`, the queue that works with the wrist down: on Violent Night 2 (2026-12-04) `sendMessage` reached the phone with 8 of 578 corrections, while the queue delivered all 2628 reports, p99 0.25 s. The queue has no reply and can hold items for days, so the phone is the judge. It drops a command older than 15 s or not newer than the last one it processed, and checks the shift against its own position and the rest of a running correction: under 1 s or over 10 s it does nothing. Every drop is a `syncDrop` log line. The phone puts the `sentAt` of the last command it processed, and whether it started a correction, into the session context (`ack`), and pushes the context after each `autoSync` and once a minute while playing. The watch takes that `ack` as the answer: it sets the last fix for `Undo`, and the watch waits for it at most 5 s before it corrects again. The watch reports each context it receives (`context` log lines), so the hall log shows whether the context reaches the watch with the wrist down. The phone does not jump: it plays the dub at 1.2x (dub behind the film) or 0.8x (dub ahead) until the shift is made up, 1 s of shift per 5 s, then goes back to 1x. So no speech is skipped or repeated. Pavel heard no difference at 0.8x-1.2x on a dialogue stretch, through `AVAudioPlayer`, which plays the dub. A new correction replaces the rest of a running one. A pause, seek, skip, apply or track switch stops it. The snapshot carries the running correction (`shift`, `rate`, `endsAt`), so the watch counts the faster or slower playback into its position, and compares a new match with the position where the running correction will end.
 
 A shift over 10 s stays a prompt: `Apply` / `Dismiss` with the success haptic, and `Apply` and the Action button send the usual `applySync`. Such a shift is almost always repeated audio in the film (+42 s on Wild Horse Nine) or the first sync after the ads.
 
@@ -201,6 +201,8 @@ Event types:
   the hall audio against the reference), `delta` against the current position
   and the output `latency`; `apply` adds `elapsed` since the match and the seek
   `target`.
+- `syncDrop` - an `autoSync` the phone did not carry out: `reason` (`inactive`: no matching session, fingerprint or playback; `stale`: older than 15 s; `repeated`: not newer than the last processed one; `small`: under 1 s after the running correction; `large`: over 10 s), its `age` since the watch sent it, the `shift` it asked for after the running correction (`small` and `large`), `pos` and the `listenID` of the run.
+- `context` - the session context to the watch: `push` and `failed` (with `error`) when the phone sends it, `receipt` when the watch reports it received it, with `age` from the push to the receipt and `rxDelay` of the report.
 - `correction` - an auto-sync correction on the phone: `phase` (`start`, `replace` for a new one over a running one, `done`, `cancel` by a pause or a jump, `undo`), `shift` (for `undo` the part taken back, with the sign of the jump), `rate`, `pos` and the `listenID` of the run.
 - `watchSample` - the watch process every 5 s during a watch listen, sent in one
   batch when the listen ends: `listenID`, `listenSec`, address space in use
@@ -389,12 +391,16 @@ The commands round-tripped over WatchConnectivity are: `play`, `pause`,
 `togglePlayPause`, `skip(seconds:)`, `seek(time:)`, `switchTrack(id:)`,
 `setVolume(_:)`, for cinema listen `listenEvent(_:)`,
 `applySync(sessionID:trackTime:matchDate:source:sha256:)`,
-`autoSync(sessionID:trackTime:matchDate:sha256:listenID:)` and
+`autoSync(sessionID:trackTime:matchDate:sha256:listenID:sentAt:)` and
 `undoSync(sessionID:)`, for session files
 `requestFile(kind:sha256:)`, and for diagnostics
-`watchDownload(_:)`, `watchSamples(_:)`, `watchAborted(_:)` and `syncMark(_:)`.
-The diagnostics commands and `listenEvent(_:)` travel over `transferUserInfo`
-instead of `sendMessage`.
+`watchDownload(_:)`, `watchSamples(_:)`, `watchAborted(_:)`, `syncMark(_:)` and
+`contextReceipt(_:)`. The channel follows who sends: a user tap goes by
+`sendMessage`, which works while the watch app is on screen, and anything the
+watch sends on its own (`autoSync`, `listenEvent(_:)` and the diagnostics
+commands) by `transferUserInfo`, which also works with the wrist down.
+`requestSession` and `requestFile` still go by `sendMessage`, so with the wrist
+down they do not reach the phone.
 When its WatchConnectivity session activates, a relaunched watch (after a crash included) restores the last session context the phone sent, since `receivedApplicationContext` is valid only after activation and WC does not re-deliver a context it already delivered, then sends `requestSession`: the phone re-sends the live session's context, or the session-ended signal when it has none, and replies with the current snapshot. An older phone build answers with a decode error and the watch keeps the restored context. A reply that says the phone has no session drops the session on the watch at once, without waiting for the session-ended context.
 Session metadata delivered to the watch carries a `tracks: [TrackInfo]` array,
 the current `activeTrackID`, an optional `serverDate` playback anchor, and

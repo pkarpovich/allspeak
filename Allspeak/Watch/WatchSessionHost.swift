@@ -71,12 +71,7 @@ final class WatchSessionHost: NSObject {
     }
 
     func broadcastCurrentSession() {
-        broadcastCurrentSession(
-            sendContext: { [weak self] payload in
-                guard let session = self?.session, session.activationState == .activated else { return }
-                try? session.updateApplicationContext(payload)
-            }
-        )
+        broadcastCurrentSession(sendContext: { [weak self] payload in self?.pushContext(payload) })
     }
 
     func broadcastCurrentSession(sendContext: ([String: Any]) -> Void) {
@@ -87,9 +82,18 @@ final class WatchSessionHost: NSObject {
     }
 
     func broadcast(metadata: SessionMetadata) {
-        guard let session, session.activationState == .activated else { return }
         guard let payload = try? metadata.toPropertyList() else { return }
-        try? session.updateApplicationContext(payload)
+        pushContext(payload)
+    }
+
+    private func pushContext(_ payload: [String: Any]) {
+        guard let session, session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else { return }
+        do {
+            try session.updateApplicationContext(payload)
+            coordinator.noteContextPush(error: nil)
+        } catch {
+            coordinator.noteContextPush(error: error.localizedDescription)
+        }
     }
 
     func broadcastSessionEnded() {
@@ -132,10 +136,10 @@ final class WatchSessionHost: NSObject {
             ) else {
                 return .empty
             }
-        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
-            guard coordinator.autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID) else {
-                return .empty
-            }
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID, let sentAt):
+            let applied = coordinator.autoSync(sessionID: sessionID, trackTime: trackTime, matchDate: matchDate, sha256: sha256, listenID: listenID, sentAt: sentAt)
+            broadcastCurrentSession()
+            guard applied else { return .empty }
         case .undoSync(let sessionID):
             guard coordinator.undoSync(sessionID: sessionID) else {
                 return .empty

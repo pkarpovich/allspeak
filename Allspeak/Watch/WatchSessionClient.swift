@@ -38,6 +38,7 @@ final class WatchSessionClient: NSObject {
     @ObservationIgnored private var autoListener: (any CinemaListening)?
     @ObservationIgnored private var autoListenID: UUID?
     @ObservationIgnored private var awaitsApplyAnswer = false
+    @ObservationIgnored private var pendingAutoSync: PendingAutoSync?
     @ObservationIgnored private var abortedListen: WatchListenTelemetry?
     @ObservationIgnored private var sessionRequestPending = false
     @ObservationIgnored private var lastSessionProbe: Date?
@@ -272,6 +273,15 @@ final class WatchSessionClient: NSObject {
         applySnapshotToMetadata(snapshot)
     }
 
+    // Each receipt is reported, so the hall log shows whether the context
+    // reaches the watch with the wrist down: the answer to autoSync rides it.
+    func receiveApplicationContext(_ context: [String: Any]) {
+        if let serverDate = (try? SessionMetadata(propertyList: context))?.serverDate {
+            report(.contextReceipt(ContextReceipt(serverDate: serverDate, receivedAt: now())))
+        }
+        handleReceivedApplicationContext(context)
+    }
+
     func handleReceivedApplicationContext(_ context: [String: Any]) {
         if SessionEndedSignal.isSessionEnded(context) {
             sessionEnded()
@@ -280,6 +290,7 @@ final class WatchSessionClient: NSObject {
         guard let meta = try? SessionMetadata(propertyList: context) else { return }
         let previous = self.metadata
         self.metadata = meta
+        receiveAck(meta.ack)
         let sessionChanged = previous?.sessionID != meta.sessionID
         let revisionChanged = previous?.sessionID == meta.sessionID && previous?.revision != meta.revision
         let fingerprintChanged = previous?.fingerprintSHA != meta.fingerprintSHA
@@ -443,27 +454,45 @@ final class WatchSessionClient: NSObject {
         return lastSnapshot?.correction
     }
 
+    // The ack comes in the context; a lost one must not stop corrections, and
+    // the phone judges a repeated shift itself.
+    static let ackTimeout: TimeInterval = 5
+
+    private struct PendingAutoSync {
+        let sentAt: Date
+        let fix: AutoListenState.Fix
+    }
+
+    private var awaitsAck: Bool {
+        guard let pendingAutoSync else { return false }
+        return now().timeIntervalSince(pendingAutoSync.sentAt) < Self.ackTimeout
+    }
+
+    // Sent with transferUserInfo even with the wrist up: sendMessage needs the
+    // app on screen, and one path never sends a correction twice.
     private func correct(_ match: FingerprintMatch, delta: Double) {
         guard let sessionID = metadata?.sessionID, let sha256 = metadata?.fingerprintSHA else { return }
         reportSuggestion(.correct, match)
-        let position = settledTime
-        awaitsApplyAnswer = true
-        sendCommand(.autoSync(
+        let sentAt = now()
+        pendingAutoSync = PendingAutoSync(sentAt: sentAt, fix: AutoListenState.Fix(shift: delta, position: settledTime))
+        report(.autoSync(
             sessionID: sessionID,
             trackTime: match.trackTime,
             matchDate: match.matchDate,
             sha256: sha256,
-            listenID: autoListenID
-        ), snapshotReplyHandler: { [weak self] snapshot in
-            guard let self else { return }
-            self.awaitsApplyAnswer = false
-            guard snapshot?.correction != nil else { return }
-            self.autoListen.lastFix = AutoListenState.Fix(shift: delta, position: position)
-        }, errorHandler: { [weak self] _ in
-            Task { @MainActor in
-                self?.awaitsApplyAnswer = false
-            }
-        })
+            listenID: autoListenID,
+            sentAt: sentAt
+        ))
+    }
+
+    private func receiveAck(_ ack: CommandAck?) {
+        guard let ack, let pending = pendingAutoSync else { return }
+        let sinceSent = ack.sentAt.timeIntervalSince(pending.sentAt)
+        guard sinceSent > -0.001 else { return }
+        pendingAutoSync = nil
+        if abs(sinceSent) < 0.001, ack.applied {
+            autoListen.lastFix = pending.fix
+        }
     }
 
     func undoAutoSync() {
@@ -528,9 +557,9 @@ final class WatchSessionClient: NSObject {
             let delta = AutoListenState.delta(match: match, interpolatedPosition: settledTime, now: now())
             update.watchDelta = delta
             report(.listenEvent(update))
-            // Until the phone answers an apply the watch still has the old position,
-            // so this match would ask for the same shift again.
-            guard !awaitsApplyAnswer else { return }
+            // Until the phone answers an apply or a correction the watch still has
+            // the old position, so this match would ask for the same shift again.
+            guard !awaitsApplyAnswer, !awaitsAck else { return }
             let hadSuggestion = autoListen.suggestion != nil
             autoListen.receive(match, delta: delta)
             if let suggestion = autoListen.suggestion, autoListen.correctsOnItsOwn(delta: delta, now: now()) {
@@ -607,7 +636,8 @@ final class WatchSessionClient: NSObject {
             fingerprintSHA: current.fingerprintSHA,
             catalogID: current.catalogID,
             subtitleSHA: current.subtitleSHA,
-            correction: snapshot.correction
+            correction: snapshot.correction,
+            ack: current.ack
         )
     }
 }
@@ -652,7 +682,7 @@ extension WatchSessionClient: WCSessionDelegate {
     nonisolated func session(_: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         let bridge = SendableDictionary(value: applicationContext)
         Task { @MainActor in
-            self.handleReceivedApplicationContext(bridge.value)
+            self.receiveApplicationContext(bridge.value)
             self.completePendingBackgroundTasksIfSettled()
         }
     }
