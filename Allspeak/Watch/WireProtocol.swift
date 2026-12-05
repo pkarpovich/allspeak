@@ -37,7 +37,10 @@ import Foundation
 //                                     whose match is applied, for the log
 //   .autoSync(sessionID:, trackTime:,  the same target, reached by playing the
 //             matchDate:, sha256:,     dub at 1.2x or 0.8x until the shift is
-//             listenID:)               made up; replaces a running correction
+//             listenID:, sentAt:)      made up; replaces a running correction.
+//                                     The phone drops one older than 15 s or
+//                                     not newer than the last it processed,
+//                                     and judges the shift itself (1-10 s)
 //   .undoSync(sessionID:)              jump back by what the last correction
 //                                     applied
 //   .watchDownload(WatchDownloadEvent) a step of getting the subtitle or the
@@ -55,6 +58,8 @@ import Foundation
 //   .watchState(WatchStateEvent)      a watch app state change or an extended
 //                                     runtime session callback during listen all
 //                                     film; the phone only logs it
+//   .contextReceipt(ContextReceipt)   the watch received a metadata context;
+//                                     the phone logs how long it took
 //
 // Metadata (iPhone -> Watch) carries the full track list so the watch
 // can render its TrackListView without a separate request:
@@ -76,6 +81,10 @@ import Foundation
 //                                             WatchCatalogDownloader)
 //   SessionMetadata.correction: Correction?  (the running auto-sync correction,
 //                                             as in PlaybackSnapshot; nil when none)
+//   SessionMetadata.ack: CommandAck?         (sentAt of the last autoSync the
+//                                             phone processed and whether it
+//                                             started a correction; the answer
+//                                             to a command that has no reply)
 //
 // Transports (one-way arrows reflect actual reachability semantics):
 //
@@ -84,24 +93,30 @@ import Foundation
 //       Rebroadcast on every switchTrack so the watch checkmark stays in
 //       sync with the iPhone-side selection, and on playback state changes
 //       (play/pause/seek/skip) so the latest-wins serverDate anchor is
-//       fresh on the watch's next wake.
+//       fresh on the watch's next wake; also after each autoSync and once a
+//       minute while playing.
 //
 //   iPhone --sendMessage (no reply)-----> Watch   PlaybackSnapshot
 //       fire-and-forget, 1Hz while reachable + playing; dropped silently
 //       when watch is asleep or out of range
 //
-//   Watch  --transferUserInfo-----------> iPhone  WatchCommand (log only)
-//       .listenEvent, .watchDownload, .watchSamples, .watchAborted, .syncMark,
-//       .watchState; queued
-//       while the phone is unreachable and delivered in order later, so each
-//       carries its own eventDate / sample dates
+//   Watch  --transferUserInfo-----------> iPhone  WatchCommand
+//       .autoSync and the log-only .listenEvent, .watchDownload,
+//       .watchSamples, .watchAborted, .syncMark, .watchState,
+//       .contextReceipt; queued while the phone is unreachable and delivered
+//       in order later, so each carries its own date. The one channel that
+//       works with the wrist down: on Violent Night 2 it delivered all 2628
+//       reports, p99 0.25 s, while sendMessage reached 8 of 578 autoSyncs.
+//       The queue can also hold items for days, hence the age checks.
 //
 //   Watch  --sendMessage (with reply)---> iPhone  WatchCommand
-//       reply payload is a PlaybackSnapshot so the watch stays fresh after
-//       every user action;
-//       applySync, autoSync and undoSync reply with PlaybackSnapshot.empty
-//       when they did nothing
-//       this is the only path that wakes the iOS app from background
+//       user taps only: the watch app is on screen, so the phone is
+//       reachable. The watch is reachable only in the foreground or a
+//       workout, never in our wrist-down background, so nothing the watch
+//       sends on its own may use it. The reply payload is a
+//       PlaybackSnapshot so the watch stays fresh after every user action;
+//       applySync and undoSync reply with PlaybackSnapshot.empty when they
+//       did nothing
 //
 // Wrapper dictionary shape (see WirePayloadKey / WirePayloadKind):
 //
@@ -121,7 +136,10 @@ import Foundation
 //      values and CodingKeys.
 //   3. Extend `WatchSessionHost.dispatch(_:)` (iOS) to dispatch it to the
 //      `PlaybackCoordinator`.
-//   4. Watch-side UI sends it through `WatchSessionClient.send(_:)`.
+//   4. Pick the channel by whether a user tap sends it: a tap goes through
+//      `WatchSessionClient.send(_:)` (sendMessage), anything the watch sends
+//      on its own goes through `report(_:)` (transferUserInfo) with its own
+//      date, and the phone answers it in the metadata context.
 //   5. Old binaries will throw `DecodingError` on the unknown kind, which
 //      is acceptable — the watch retries on next user tap.
 
@@ -136,7 +154,7 @@ enum WatchCommand: Codable, Equatable, Sendable {
     case requestSession
     case listenEvent(ListenUpdate)
     case applySync(sessionID: UUID, trackTime: Double, matchDate: Date, source: ListenSource, sha256: String, listenID: UUID? = nil)
-    case autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?)
+    case autoSync(sessionID: UUID, trackTime: Double, matchDate: Date, sha256: String, listenID: UUID?, sentAt: Date)
     case undoSync(sessionID: UUID)
     case watchDownload(WatchDownloadEvent)
     case requestFile(kind: WatchDownloadEvent.Kind, sha256: String)
@@ -144,6 +162,7 @@ enum WatchCommand: Codable, Equatable, Sendable {
     case watchAborted(WatchListenTelemetry)
     case syncMark(SyncMark)
     case watchState(WatchStateEvent)
+    case contextReceipt(ContextReceipt)
 
     private enum CodingKeys: String, CodingKey {
         case kind
@@ -163,6 +182,8 @@ enum WatchCommand: Codable, Equatable, Sendable {
         case mark
         case state
         case fileKind
+        case sentAt
+        case receipt
     }
 
     private enum Kind: String, Codable {
@@ -184,6 +205,7 @@ enum WatchCommand: Codable, Equatable, Sendable {
         case watchAborted
         case syncMark
         case watchState
+        case contextReceipt
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -220,13 +242,14 @@ enum WatchCommand: Codable, Equatable, Sendable {
             try container.encode(source, forKey: .source)
             try container.encode(sha256, forKey: .sha256)
             try container.encodeIfPresent(listenID, forKey: .listenID)
-        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID):
+        case .autoSync(let sessionID, let trackTime, let matchDate, let sha256, let listenID, let sentAt):
             try container.encode(Kind.autoSync, forKey: .kind)
             try container.encode(sessionID, forKey: .sessionID)
             try container.encode(trackTime, forKey: .trackTime)
             try container.encode(matchDate, forKey: .matchDate)
             try container.encode(sha256, forKey: .sha256)
             try container.encodeIfPresent(listenID, forKey: .listenID)
+            try container.encode(sentAt, forKey: .sentAt)
         case .undoSync(let sessionID):
             try container.encode(Kind.undoSync, forKey: .kind)
             try container.encode(sessionID, forKey: .sessionID)
@@ -249,6 +272,9 @@ enum WatchCommand: Codable, Equatable, Sendable {
         case .watchState(let event):
             try container.encode(Kind.watchState, forKey: .kind)
             try container.encode(event, forKey: .state)
+        case .contextReceipt(let receipt):
+            try container.encode(Kind.contextReceipt, forKey: .kind)
+            try container.encode(receipt, forKey: .receipt)
         }
     }
 
@@ -289,7 +315,8 @@ enum WatchCommand: Codable, Equatable, Sendable {
                 trackTime: try container.decode(Double.self, forKey: .trackTime),
                 matchDate: try container.decode(Date.self, forKey: .matchDate),
                 sha256: try container.decode(String.self, forKey: .sha256),
-                listenID: try container.decodeIfPresent(UUID.self, forKey: .listenID)
+                listenID: try container.decodeIfPresent(UUID.self, forKey: .listenID),
+                sentAt: try container.decode(Date.self, forKey: .sentAt)
             )
         case .undoSync:
             self = .undoSync(sessionID: try container.decode(UUID.self, forKey: .sessionID))
@@ -308,6 +335,8 @@ enum WatchCommand: Codable, Equatable, Sendable {
             self = .syncMark(try container.decode(SyncMark.self, forKey: .mark))
         case .watchState:
             self = .watchState(try container.decode(WatchStateEvent.self, forKey: .state))
+        case .contextReceipt:
+            self = .contextReceipt(try container.decode(ContextReceipt.self, forKey: .receipt))
         }
     }
 }
@@ -332,6 +361,7 @@ struct SessionMetadata: Codable, Equatable, Sendable {
     let catalogID: UUID?
     let subtitleSHA: String?
     let correction: PlaybackSnapshot.Correction?
+    let ack: CommandAck?
 
     init(
         sessionID: UUID,
@@ -347,7 +377,8 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         fingerprintSHA: String? = nil,
         catalogID: UUID? = nil,
         subtitleSHA: String? = nil,
-        correction: PlaybackSnapshot.Correction? = nil
+        correction: PlaybackSnapshot.Correction? = nil,
+        ack: CommandAck? = nil
     ) {
         self.sessionID = sessionID
         self.revision = revision
@@ -363,11 +394,12 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         self.catalogID = catalogID
         self.subtitleSHA = subtitleSHA
         self.correction = correction
+        self.ack = ack
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, revision, title, duration, cueCount, isPlaying, currentTime, tracks, activeTrackID, serverDate
-        case fingerprintSHA, catalogID, subtitleSHA, correction
+        case fingerprintSHA, catalogID, subtitleSHA, correction, ack
     }
 
     init(from decoder: any Decoder) throws {
@@ -386,7 +418,18 @@ struct SessionMetadata: Codable, Equatable, Sendable {
         self.catalogID = try container.decodeIfPresent(UUID.self, forKey: .catalogID)
         self.subtitleSHA = try container.decodeIfPresent(String.self, forKey: .subtitleSHA)
         self.correction = try container.decodeIfPresent(PlaybackSnapshot.Correction.self, forKey: .correction)
+        self.ack = try container.decodeIfPresent(CommandAck.self, forKey: .ack)
     }
+}
+
+struct CommandAck: Codable, Equatable, Sendable {
+    let sentAt: Date
+    let applied: Bool
+}
+
+struct ContextReceipt: Codable, Equatable, Sendable {
+    let serverDate: Date
+    let receivedAt: Date
 }
 
 struct WatchDownloadEvent: Codable, Equatable, Sendable {

@@ -57,6 +57,20 @@ enum DiagnosticsEvent: Sendable {
         case undo
     }
 
+    enum SyncDropReason: String, Sendable {
+        case inactive
+        case stale
+        case repeated
+        case small
+        case large
+    }
+
+    enum ContextPhase: String, Sendable {
+        case push
+        case failed
+        case receipt
+    }
+
     struct Listen: Sendable {
         var listenID: UUID?
         var source: ListenSource
@@ -99,6 +113,8 @@ enum DiagnosticsEvent: Sendable {
     case watchState(kind: String, state: String, pos: Double?, rxDelay: Double)
     case mark(source: ListenSource, pos: Double, watchPos: Double?, rxDelay: Double?)
     case correction(phase: CorrectionPhase, shift: Double, rate: Double, pos: Double, listenID: UUID?)
+    case syncDrop(reason: SyncDropReason, age: Double, shift: Double?, pos: Double?, listenID: UUID?)
+    case context(phase: ContextPhase, pos: Double?, age: Double? = nil, rxDelay: Double? = nil, error: String? = nil)
 
     var name: String {
         switch self {
@@ -123,6 +139,8 @@ enum DiagnosticsEvent: Sendable {
         case .watchState: return "watchState"
         case .mark: return "mark"
         case .correction: return "correction"
+        case .syncDrop: return "syncDrop"
+        case .context: return "context"
         }
     }
 
@@ -262,6 +280,18 @@ enum DiagnosticsEvent: Sendable {
             builder.add("rate", rate)
             builder.addPosition("pos", pos)
             builder.add("listenID", listenID?.uuidString)
+        case let .syncDrop(reason, age, shift, pos, listenID):
+            builder.add("reason", reason.rawValue)
+            builder.addPosition("age", age)
+            builder.addPosition("shift", shift)
+            builder.addPosition("pos", pos)
+            builder.add("listenID", listenID?.uuidString)
+        case let .context(phase, pos, age, rxDelay, error):
+            builder.add("phase", phase.rawValue)
+            builder.addPosition("pos", pos)
+            builder.addPosition("age", age)
+            builder.addPosition("rxDelay", rxDelay)
+            builder.add("error", error)
         }
         return builder.line()
     }

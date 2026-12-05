@@ -376,4 +376,29 @@ struct DiagnosticsEventTests {
                 == #"{"ts":"2026-06-12T19:43:02.000Z","event":"correction","phase":"start","shift":-1.8,"rate":0.8,"pos":600.25,"listenID":"5E5E5E5E-0000-4000-8000-000000000001"}"#
         )
     }
+
+    @Test("a dropped autoSync writes its reason, age, shift, position and listen id")
+    func syncDropLine() {
+        let listenID = UUID(uuidString: "5E5E5E5E-0000-4000-8000-000000000001")!
+        #expect(
+            DiagnosticsEvent.syncDrop(reason: .small, age: 0.1304, shift: 0.42, pos: 600.25, listenID: listenID).jsonLine(timestamp: ts)
+                == #"{"ts":"2026-06-12T19:43:02.000Z","event":"syncDrop","reason":"small","age":0.13,"shift":0.42,"pos":600.25,"listenID":"5E5E5E5E-0000-4000-8000-000000000001"}"#
+        )
+    }
+
+    @Test("a context push writes its phase and position, a receipt adds its age and delivery delay")
+    func contextLines() {
+        #expect(
+            DiagnosticsEvent.context(phase: .push, pos: 600.25).jsonLine(timestamp: ts)
+                == #"{"ts":"2026-06-12T19:43:02.000Z","event":"context","phase":"push","pos":600.25}"#
+        )
+        #expect(
+            DiagnosticsEvent.context(phase: .receipt, pos: 600.25, age: 0.4, rxDelay: 0.13).jsonLine(timestamp: ts)
+                == #"{"ts":"2026-06-12T19:43:02.000Z","event":"context","phase":"receipt","pos":600.25,"age":0.4,"rxDelay":0.13}"#
+        )
+        #expect(
+            DiagnosticsEvent.context(phase: .failed, pos: nil, error: "not paired").jsonLine(timestamp: ts)
+                == #"{"ts":"2026-06-12T19:43:02.000Z","event":"context","phase":"failed","error":"not paired"}"#
+        )
+    }
 }
