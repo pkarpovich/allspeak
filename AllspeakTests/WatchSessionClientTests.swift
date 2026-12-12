@@ -1121,8 +1121,8 @@ struct WatchSessionClientTests {
         #expect(!FileManager.default.fileExists(atPath: markerURL.path))
     }
 
-    @Test("markDesync reports the watch's film position through the transfer queue")
-    func markDesyncReported() throws {
+    @Test("a mark captured at the flag tap reports the watch's film position and the chosen kind through the transfer queue")
+    func markReported() throws {
         let (client, sender, dir) = try makeClient()
         defer { try? FileManager.default.removeItem(at: dir) }
         let markDate = Date(timeIntervalSince1970: 4_000_000)
@@ -1133,9 +1133,17 @@ struct WatchSessionClientTests {
         )
         client.handleReceivedApplicationContext(try meta.toPropertyList())
 
-        client.markDesync()
+        let point = client.markPoint()
+        client.now = { markDate.addingTimeInterval(5) }
+        var audio = point
+        audio.kind = .audio
+        client.send(point)
+        client.send(audio)
 
-        #expect(Self.sentCommands(sender.transferredUserInfo) == [.syncMark(SyncMark(eventDate: markDate, position: 321))])
+        #expect(Self.sentCommands(sender.transferredUserInfo) == [
+            .syncMark(SyncMark(eventDate: markDate, position: 321)),
+            .syncMark(SyncMark(eventDate: markDate, position: 321, kind: .audio)),
+        ])
         #expect(sender.sentMessages.isEmpty)
     }
 

@@ -77,7 +77,7 @@ struct PlayerView: View {
                         onClip: presentClip,
                         onSwitchTrack: switchTrack,
                         onSelectHall: selectHall,
-                        onMarkDesync: { PlaybackCoordinator.shared.markDesync(source: .phone) }
+                        onMarkDesync: { PlaybackCoordinator.shared.mark(source: .phone, kind: .desync) }
                     )
                     .padding(.top, 18)
 

@@ -53,8 +53,10 @@ import Foundation
 //                                     one watch listen; the phone only logs them
 //   .watchAborted(WatchListenTelemetry) a watch listen whose process died before
 //                                     it finished, found on the next launch
-//   .syncMark(SyncMark)               the user marked the dub out of sync on the
-//                                     watch; the phone only logs it
+//   .syncMark(SyncMark)               the user marked the dub on the watch as out
+//                                     of sync or as a bad stretch of the track
+//                                     (kind), at the flag tap; the phone only
+//                                     logs it
 //   .watchState(WatchStateEvent)      a watch app state change or an extended
 //                                     runtime session callback during listen all
 //                                     film; the phone only logs it
@@ -529,9 +531,28 @@ struct WatchStateEvent: Codable, Equatable, Sendable {
     let eventDate: Date
 }
 
+enum MarkKind: String, Codable, Sendable {
+    case desync
+    case audio
+}
+
 struct SyncMark: Codable, Equatable, Sendable {
     let eventDate: Date
     let position: Double
+    var kind: MarkKind = .desync
+}
+
+extension SyncMark {
+    private enum CodingKeys: String, CodingKey {
+        case eventDate, position, kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        eventDate = try container.decode(Date.self, forKey: .eventDate)
+        position = try container.decode(Double.self, forKey: .position)
+        kind = try container.decodeIfPresent(MarkKind.self, forKey: .kind) ?? .desync
+    }
 }
 
 struct WatchListenTelemetry: Codable, Equatable, Sendable {
