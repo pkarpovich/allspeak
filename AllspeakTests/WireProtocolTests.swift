@@ -28,6 +28,7 @@ struct WireProtocolTests {
         ])),
         WatchCommand.watchAborted(WatchListenTelemetry(listenID: testListenID, startedAt: Date(timeIntervalSince1970: 1_000_000), samples: [])),
         WatchCommand.syncMark(SyncMark(eventDate: Date(timeIntervalSince1970: 1_000_000.5), position: 4321.25)),
+        WatchCommand.syncMark(SyncMark(eventDate: Date(timeIntervalSince1970: 1_000_000.5), position: 4321.25, kind: .audio)),
         WatchCommand.watchState(WatchStateEvent(kind: .app, state: "inactive", eventDate: Date(timeIntervalSince1970: 1_000_001.25))),
         WatchCommand.watchState(WatchStateEvent(kind: .runtime, state: "didInvalidate:suppressedBySystem", eventDate: Date(timeIntervalSince1970: 1_000_002))),
         WatchCommand.requestSession,
@@ -69,6 +70,19 @@ struct WireProtocolTests {
         let plist = try command.toPropertyList()
         let decoded = try WatchCommand(propertyList: plist)
         #expect(decoded == command)
+    }
+
+    @Test("a mark from an older watch build, without a kind, decodes as out of sync")
+    func syncMarkWithoutKind() throws {
+        var plist = try WatchCommand.syncMark(SyncMark(eventDate: Date(timeIntervalSince1970: 1_000_000.5), position: 4321.25, kind: .audio)).toPropertyList()
+        let payload = try #require(plist[WirePayloadKey.payload] as? Data)
+        var json = try #require(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        var mark = try #require(json["mark"] as? [String: Any])
+        mark.removeValue(forKey: "kind")
+        json["mark"] = mark
+        plist[WirePayloadKey.payload] = try JSONSerialization.data(withJSONObject: json)
+
+        #expect(try WatchCommand(propertyList: plist) == .syncMark(SyncMark(eventDate: Date(timeIntervalSince1970: 1_000_000.5), position: 4321.25)))
     }
 
     @Test("WatchCommand rejects wrong kind discriminator")

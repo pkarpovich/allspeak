@@ -212,9 +212,7 @@ Event types:
 - `watchAborted` - a watch listen whose process died before it finished
   (crash, jetsam, force quit), reported on the next launch with `listenSec` of
   its last sample, followed by its `watchSample` lines.
-- `mark` - the user marked the dub out of sync: `source`, and on the watch also
-  the watch's own `watchPos`. On the watch it is the flag circle between the
-  ±1 s buttons; on the phone it is the last item of the title menu.
+- `mark` - the user marked a point of the dub: `source`, `kind` (`desync` for out of sync, `audio` for a bad stretch of the track), and on the watch also the watch's own `watchPos`. On the watch it is the flag circle between the ±1 s buttons: the tap takes the position, then a dialog asks Out of sync or Bad audio. On the phone it is the last item of the title menu and always `desync`. A line without `kind` comes from an older build and means `desync`.
 - `download` - a step of getting a file on the watch: `kind` (subtitle or fingerprint), `phase` (`start`, `done`, `failed`, `cached`), `source` (`catalog` or `phone`, absent for `cached`), `sha`, `attempt`, and `bytes` / `seconds` on success or `error` on failure. For a file from the phone `seconds` counts from the moment the phone queued it. `cached` means the file was already on the watch when the session opened.
 - `transfer` - a step of the phone sending a file to the watch: `kind`, `phase`, `sha`. `queued` carries `bytes`. `pending` is a repeated request for a file still in the queue and carries `progress` (0-1), so a transfer that does not move shows as the same `progress` in successive lines. `missing` means no session on the phone has that sha. `cancel` means the watch got the file another way. `sent` and `failed` carry `seconds` since `queued`, `failed` also `error`.
 - `sessionRequest` - the watch asked the phone for the live session: on a watch launch and every 5 minutes of listen all film. A run of these lines with the wrist down shows that the watch still reaches the phone.

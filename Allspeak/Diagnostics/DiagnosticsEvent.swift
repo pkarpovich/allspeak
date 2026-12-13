@@ -111,7 +111,7 @@ enum DiagnosticsEvent: Sendable {
     case watchSample(listenID: UUID, sample: WatchSample, rxDelay: Double)
     case watchAborted(listenID: UUID, listenSec: Double?, rxDelay: Double)
     case watchState(kind: String, state: String, pos: Double?, rxDelay: Double)
-    case mark(source: ListenSource, pos: Double, watchPos: Double?, rxDelay: Double?)
+    case mark(source: ListenSource, kind: MarkKind, pos: Double, watchPos: Double?, rxDelay: Double?)
     case correction(phase: CorrectionPhase, shift: Double, rate: Double, pos: Double, listenID: UUID?)
     case syncDrop(reason: SyncDropReason, age: Double, shift: Double?, pos: Double?, listenID: UUID?)
     case context(phase: ContextPhase, pos: Double?, age: Double? = nil, rxDelay: Double? = nil, error: String? = nil)
@@ -269,8 +269,9 @@ enum DiagnosticsEvent: Sendable {
             builder.add("state", state)
             builder.addPosition("pos", pos)
             builder.addPosition("rxDelay", rxDelay)
-        case let .mark(source, pos, watchPos, rxDelay):
+        case let .mark(source, kind, pos, watchPos, rxDelay):
             builder.add("source", source.rawValue)
+            builder.add("kind", kind.rawValue)
             builder.addPosition("pos", pos)
             builder.addPosition("watchPos", watchPos)
             builder.addPosition("rxDelay", rxDelay)

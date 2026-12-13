@@ -821,8 +821,8 @@ final class PlaybackCoordinator {
             noteWatchSamples(telemetry)
         case .watchAborted(let telemetry):
             noteWatchAborted(telemetry)
-        case .syncMark(let mark):
-            markDesync(source: .watch, watchPosition: mark.position, eventDate: mark.eventDate)
+        case .syncMark(let point):
+            mark(source: .watch, kind: point.kind, watchPosition: point.position, eventDate: point.eventDate)
         case .watchState(let event):
             noteWatchState(event)
         case .contextReceipt(let receipt):
@@ -858,9 +858,9 @@ final class PlaybackCoordinator {
         noteWatchSamples(telemetry)
     }
 
-    func markDesync(source: ListenSource, watchPosition: Double? = nil, eventDate: Date? = nil) {
+    func mark(source: ListenSource, kind: MarkKind, watchPosition: Double? = nil, eventDate: Date? = nil) {
         guard let controller else { return }
-        diagnostics.log(.mark(source: source, pos: controller.livePosition, watchPos: watchPosition, rxDelay: rxDelay(since: eventDate)))
+        diagnostics.log(.mark(source: source, kind: kind, pos: controller.livePosition, watchPos: watchPosition, rxDelay: rxDelay(since: eventDate)))
     }
 
     func noteWatchState(_ event: WatchStateEvent) {

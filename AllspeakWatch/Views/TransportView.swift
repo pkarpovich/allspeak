@@ -55,6 +55,8 @@ struct TransportView: View {
     // the native indicator (digitalCrownAccessory visibility) and draw a custom
     // bar - ask Pavel before going there.
     @State private var marks = 0
+    @State private var pendingMark: SyncMark?
+    @State private var showsMarked = false
     @State private var volume: Double = 0.5
     @State private var isAdjustingVolume = false
     @State private var volumeActivityTask: Task<Void, Never>?
@@ -324,7 +326,7 @@ struct TransportView: View {
 
     private func markButton(size: CGFloat) -> some View {
         Button(action: handleMark) {
-            Image(systemName: Tokens.Icon.flag)
+            Image(systemName: showsMarked ? Tokens.Icon.inSync : Tokens.Icon.flag)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Tokens.text)
         }
@@ -332,7 +334,21 @@ struct TransportView: View {
         .buttonBorderShape(.circle)
         .frame(width: size, height: size)
         .sensoryFeedback(.success, trigger: marks)
-        .accessibilityLabel("Mark out of sync")
+        .accessibilityLabel("Mark")
+        .confirmationDialog(
+            markTitle,
+            isPresented: Binding(get: { pendingMark != nil }, set: { if !$0 { pendingMark = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingMark
+        ) { mark in
+            Button("Out of sync") { send(mark, kind: .desync) }
+            Button("Bad audio") { send(mark, kind: .audio) }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var markTitle: String {
+        pendingMark.map { "Mark at \(WatchTransportFormat.elapsedLabel($0.position))" } ?? ""
     }
 
     private func handleAutoListen() {
@@ -344,8 +360,19 @@ struct TransportView: View {
     }
 
     private func handleMark() {
-        client.markDesync()
+        pendingMark = client.markPoint()
+    }
+
+    private func send(_ point: SyncMark, kind: MarkKind) {
+        var mark = point
+        mark.kind = kind
+        client.send(mark)
         marks += 1
+        showsMarked = true
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            showsMarked = false
+        }
     }
 
     private var isPlaying: Bool {

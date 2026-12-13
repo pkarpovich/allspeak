@@ -223,8 +223,12 @@ final class WatchSessionClient: NSObject {
         sender.transferUserInfo(payload)
     }
 
-    func markDesync() {
-        report(.syncMark(SyncMark(eventDate: now(), position: interpolatedTime)))
+    func markPoint() -> SyncMark {
+        SyncMark(eventDate: now(), position: interpolatedTime)
+    }
+
+    func send(_ mark: SyncMark) {
+        report(.syncMark(mark))
     }
 
     // Read before any listen can start (the Action button starts one right

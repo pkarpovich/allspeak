@@ -2143,18 +2143,19 @@ struct PlaybackCoordinatorTests {
         #expect(line["rxDelay"] as? Double == 4)
     }
 
-    @Test("an out-of-sync mark logs the player position, and the watch's own position when it came from the watch")
-    func desyncMarksLogged() async throws {
+    @Test("a mark logs its kind and the player position, and the watch's own position when it came from the watch")
+    func marksLogged() async throws {
         let fixture = try await Self.makeListenFixture(withFingerprint: true)
         defer { Self.tearDown(fixture) }
         fixture.coordinator.controller?.seek(to: 1.0)
 
-        fixture.coordinator.markDesync(source: .phone)
-        fixture.coordinator.apply(.syncMark(SyncMark(eventDate: Self.listenNow.addingTimeInterval(-3), position: 0.5)))
+        fixture.coordinator.mark(source: .phone, kind: .desync)
+        fixture.coordinator.apply(.syncMark(SyncMark(eventDate: Self.listenNow.addingTimeInterval(-3), position: 0.5, kind: .audio)))
 
         let logURL = try #require(fixture.log.currentFileURL)
         let lines = try Self.readJSONLines(logURL).filter { $0["event"] as? String == "mark" }
         #expect(lines.map { $0["source"] as? String } == ["phone", "watch"])
+        #expect(lines.map { $0["kind"] as? String } == ["desync", "audio"])
         #expect(lines.map { $0["pos"] as? Double } == [1.0, 1.0])
         #expect(lines[0]["watchPos"] == nil)
         #expect(lines[0]["rxDelay"] == nil)
