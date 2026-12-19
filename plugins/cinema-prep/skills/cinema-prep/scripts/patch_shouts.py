@@ -16,9 +16,11 @@ Detection modes (detect):
     worst shouts never get a draft cue and stay invisible to the patch.
   * --source SRC (recommended, added 2026-09 after the Terminator 2 shout report):
     compare the SOURCE mix peak vs the STEM peak per cue and flag where the stem
-    dropped src_drop_db below the source AND the source itself was loud
-    (>= src_floor). This catches killed AND attenuated cries and does not depend on
-    the shout being audible enough for clean ASR.
+    dropped src_drop_db below the source AND the source cue is no more than
+    src_below_median dB under the film's median source cue peak. This catches killed
+    AND attenuated cries and does not depend on the shout being audible enough for
+    clean ASR. The floor is relative because dialogue peaks sit near -20 dB in most
+    rips: a fixed -15 dB floor flagged 0 cues on Dune Part Three and Avengers.
 
 splice: with --srt, the recovered segment is gain-matched so its peak lands at the
 dialogue-median peak (+3 dB, shouts sit a touch above talk); without it, spliced
@@ -87,9 +89,9 @@ def detect(args):
         raise SystemExit("no usable cues")
 
     if args.source:
-        flagged = [r for r in rows
-                   if r[1] is not None and (r[1] - r[0]) >= args.src_drop_db and r[1] >= args.src_floor]
-        print(f"[patch] source-drop mode: drop>={args.src_drop_db:.0f} dB, src>={args.src_floor:.0f} dB")
+        floor = float(np.median([r[1] for r in rows])) - args.src_below_median
+        flagged = [r for r in rows if (r[1] - r[0]) >= args.src_drop_db and r[1] >= floor]
+        print(f"[patch] source-drop mode: drop>={args.src_drop_db:.0f} dB, src>={floor:.1f} dB")
     else:
         median = float(np.median([r[0] for r in rows]))
         thr = median - args.drop_db
@@ -179,8 +181,9 @@ def main():
     d.add_argument("--out", required=True)
     d.add_argument("--source", help="source mix; enables source-vs-stem drop detection")
     d.add_argument("--drop-db", type=float, default=20.0, help="subs-only mode: dB below median cue peak")
-    d.add_argument("--src-drop-db", type=float, default=25.0, help="source mode: min source-minus-stem drop")
-    d.add_argument("--src-floor", type=float, default=-15.0, help="source mode: min source peak to bother")
+    d.add_argument("--src-drop-db", type=float, default=20.0, help="source mode: min source-minus-stem drop")
+    d.add_argument("--src-below-median", type=float, default=12.0,
+                   help="source mode: skip cues quieter in the source than median cue peak minus this")
     d.set_defaults(func=detect)
 
     s = sub.add_parser("splice")
